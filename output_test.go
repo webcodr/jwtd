@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -803,5 +806,132 @@ func TestDecodeAndPrintJWE_SeparateVerifyKey(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func renderTokenHuman(t *testing.T, token string, keys tokenKeys) (string, error) {
+	t.Helper()
+	l, err := openToken(token, keys)
+	if err != nil {
+		t.Fatalf("openToken: %v", err)
+	}
+	var buf bytes.Buffer
+	err = renderLayerHuman(&buf, newFormatter(), l)
+	return stripANSI(buf.String()), err
+}
+
+func TestRenderCertificates_Human(t *testing.T) {
+	pinTime(t, time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC).Unix())
+	chain := newTestCertChain(t, "leaf.example")
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{"x5c": chain.x5c()}, jwt.MapClaims{"sub": "u1"})
+
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	certs := strings.Index(out, "Certificates")
+	payload := strings.Index(out, "Payload")
+	if certs < 0 || payload < 0 || certs > payload {
+		t.Fatalf("want a Certificates section between Header and Payload:\n%s", out)
+	}
+	for _, want := range []string{
+		"[0] leaf",
+		"Subject:  CN=leaf.example,O=jwtd",
+		"Issuer:   CN=jwtd Test Root",
+		"Valid:    2025-01-01T00:00:00Z to 2026-01-01T00:00:00Z (expired 3d ago)",
+		"Key:      RSA 2048",
+		"SANs:     DNS:leaf.example, email:ops@leaf.example",
+		"SHA-256:",
+		"[1] root",
+		"Key:      ECDSA P-256",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderCertificates_TimezoneAndNotYetValid(t *testing.T) {
+	pinTime(t, time.Date(2024, 12, 31, 23, 55, 0, 0, time.UTC).Unix())
+	prev := displayLocation
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatalf("loading location: %v", err)
+	}
+	displayLocation = loc
+	t.Cleanup(func() { displayLocation = prev })
+
+	chain := newTestCertChain(t, "leaf.example")
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{"x5c": chain.x5c()}, jwt.MapClaims{"sub": "u1"})
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(out, "2025-01-01T01:00:00+01:00 to 2026-01-01T01:00:00+01:00 (not yet valid, in 5m)") {
+		t.Errorf("want the validity window in the display timezone with a not-yet-valid note:\n%s", out)
+	}
+}
+
+func TestRenderCertificates_EscapesSubject(t *testing.T) {
+	chain := newTestCertChain(t, "evil\x1b[31m\u202e.example")
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{"x5c": chain.x5c()}, jwt.MapClaims{"sub": "u1"})
+	l, err := openToken(token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("openToken: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := renderLayerHuman(&buf, newFormatter(), l); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	section := buf.String()[strings.Index(buf.String(), "Certificates"):]
+	section = section[:strings.Index(section, "Payload")]
+	if strings.ContainsRune(stripANSI(section), 0x1b) || strings.ContainsRune(section, 0x202e) {
+		t.Errorf("certificate subject reached the terminal raw: %q", section)
+	}
+}
+
+func TestRenderCertificates_MalformedX5CDoesNotFail(t *testing.T) {
+	token := signJWTWithHeader(t, generateRSAKey(t), map[string]any{"x5c": "nope"}, jwt.MapClaims{"sub": "u1"})
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("a malformed x5c must not fail the decode: %v", err)
+	}
+	if !strings.Contains(out, "x5c is not an array") {
+		t.Errorf("want a note about the malformed x5c:\n%s", out)
+	}
+}
+
+func TestRenderCertificates_ThumbprintLines(t *testing.T) {
+	chain := newTestCertChain(t, "leaf.example")
+	sum := sha256.Sum256(chain.leafDER)
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{
+		"x5c":      chain.x5c(),
+		"x5t#S256": base64.RawURLEncoding.EncodeToString(sum[:]),
+		"x5t":      "AAAA",
+	}, jwt.MapClaims{"sub": "u1"})
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{"x5t#S256: matches the leaf certificate", "x5t: does not match the leaf certificate"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderCertificates_NestedJWE(t *testing.T) {
+	chain := newTestCertChain(t, "leaf.example")
+	inner := signJWTWithHeader(t, chain.leafKey, map[string]any{"x5c": chain.x5c()}, jwt.MapClaims{"sub": "u1"})
+	recipient := generateRSAKey(t)
+	outer := encryptJWE(t, recipient, []byte(inner))
+
+	out, err := renderTokenHuman(t, outer, tokenKeys{decrypt: writeKeyFile(t, recipient)})
+	if err != nil && !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	nested := strings.Index(out, "Decrypted Payload (nested JWT)")
+	if nested < 0 || !strings.Contains(out[nested:], "[0] leaf") {
+		t.Errorf("want the nested token's certificates inside the nested section:\n%s", out)
 	}
 }

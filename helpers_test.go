@@ -836,3 +836,18 @@ func newTestCertChain(t *testing.T, leafCN string) testCertChain {
 func (c testCertChain) x5c() []any {
 	return []any{base64.StdEncoding.EncodeToString(c.leafDER), base64.StdEncoding.EncodeToString(c.rootDER)}
 }
+
+// signJWTWithHeader signs an RS256 JWT with extra header members, such as an
+// x5c chain.
+func signJWTWithHeader(t *testing.T, key *rsa.PrivateKey, header map[string]any, claims jwt.MapClaims) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	for k, v := range header {
+		token.Header[k] = v
+	}
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatalf("signing JWT: %v", err)
+	}
+	return signed
+}

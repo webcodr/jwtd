@@ -187,6 +187,9 @@ func renderLayerHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
+	if err := printCertificates(w, summarizeX5C(l.header)); err != nil {
+		return err
+	}
 	if !l.decrypted {
 		return printEncryptedParts(w, l.jweToken)
 	}
@@ -202,6 +205,9 @@ func renderJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		return err
 	}
 	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if err := printCertificates(w, summarizeX5C(p.header)); err != nil {
 		return err
 	}
 	// formatTimestamps rewrites claim values into display strings, so it runs
@@ -233,6 +239,99 @@ func renderJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		return fmt.Errorf("%w: %s", errInvalidSignature, l.sig.reason)
 	}
 	return nil
+}
+
+// printCertificates prints a header's x5c chain as a Certificates section
+// followed by a blank line, or nothing when the header has no x5c. It is
+// display only: the chain is never used to verify the token. Every string that
+// comes from a certificate is terminal-escaped, since the token supplied it.
+func printCertificates(w io.Writer, chain *certChain) error {
+	if chain == nil {
+		return nil
+	}
+	if err := labelStyle.fprintln(w, "Certificates"); err != nil {
+		return err
+	}
+	if chain.Note != "" {
+		if err := dimStyle.fprintf(w, "  %s\n", chain.Note); err != nil {
+			return err
+		}
+	}
+	for i, c := range chain.Certs {
+		if err := keyStyle.fprintf(w, "  [%d] %s\n", i, certRole(chain, i)); err != nil {
+			return err
+		}
+		if c.Err != "" {
+			if err := dimStyle.fprintf(w, "    %s\n", escapeTerminalText([]byte(c.Err))); err != nil {
+				return err
+			}
+			continue
+		}
+		lines := [][2]string{
+			{"Subject:", escapeTerminalText([]byte(c.Subject))},
+			{"Issuer:", escapeTerminalText([]byte(c.Issuer))},
+			{"Serial:", c.Serial},
+			{"Valid:", certValidity(c)},
+			{"Key:", c.PublicKey},
+		}
+		if len(c.SANs) > 0 {
+			lines = append(lines, [2]string{"SANs:", escapeTerminalText([]byte(strings.Join(c.SANs, ", ")))})
+		}
+		lines = append(lines, [2]string{"SHA-256:", c.SHA256})
+		for _, line := range lines {
+			if _, err := fmt.Fprintf(w, "    %-9s %s\n", line[0], line[1]); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range []struct {
+		header string
+		match  *bool
+	}{{"x5t#S256", chain.X5tS256Match}, {"x5t", chain.X5tMatch}} {
+		if m.match == nil {
+			continue
+		}
+		if *m.match {
+			if err := validStyle.fprintln(w, "  "+m.header+": matches the leaf certificate"); err != nil {
+				return err
+			}
+		} else if err := invalidStyle.fprintln(w, "  "+m.header+": does not match the leaf certificate"); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(w)
+	return err
+}
+
+// certRole names a chain position: the first certificate is the leaf, a
+// self-issued last one (beyond the leaf) is the root, and the rest are
+// intermediates. Self-issued is a name comparison, not a validation.
+func certRole(chain *certChain, i int) string {
+	last := len(chain.Certs) - 1
+	switch {
+	case i == 0:
+		return "leaf"
+	case i == last && chain.Certs[i].SelfIssued:
+		return "root"
+	default:
+		return "intermediate"
+	}
+}
+
+// certValidity renders a certificate's validity window in the display timezone,
+// with a note relative to the same clock the claim annotations use, so --at and
+// --tz apply to certificates as they do to exp and nbf.
+func certValidity(c certSummary) string {
+	window := c.NotBefore.In(displayLocation).Format(time.RFC3339) + " to " + c.NotAfter.In(displayLocation).Format(time.RFC3339)
+	now := timeNow()
+	switch {
+	case now.Before(c.NotBefore):
+		return window + " (not yet valid, in " + humanizeSeconds(secondsBetween(c.NotBefore, now)) + ")"
+	case now.After(c.NotAfter):
+		return window + " (expired " + humanizeSeconds(secondsBetween(now, c.NotAfter)) + " ago)"
+	default:
+		return window + " (expires in " + humanizeSeconds(secondsBetween(c.NotAfter, now)) + ")"
+	}
 }
 
 // renderNestedHuman prints a token a JWE decrypted to under its own label. It

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -333,5 +334,41 @@ func TestDecodeJWEJSON_ClaimsUnreachable(t *testing.T) {
 	}
 	if out["claimsValid"] != false {
 		t.Errorf("claimsValid = %v, want false", out["claimsValid"])
+	}
+}
+
+func TestDecodeJWTJSON_Certificates(t *testing.T) {
+	chain := newTestCertChain(t, "leaf.example")
+	sum := sha256.Sum256(chain.leafDER)
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{
+		"x5c":      chain.x5c(),
+		"x5t#S256": base64.RawURLEncoding.EncodeToString(sum[:]),
+	}, jwt.MapClaims{"sub": "u1"})
+
+	out, err := decodeJWTJSONMap(t, token, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	certs, ok := out["certificates"].([]any)
+	if !ok || len(certs) != 2 {
+		t.Fatalf("certificates = %v, want two entries", out["certificates"])
+	}
+	leaf := certs[0].(map[string]any)
+	if leaf["subject"] != "CN=leaf.example,O=jwtd" || leaf["notAfter"] != "2026-01-01T00:00:00Z" || leaf["publicKey"] != "RSA 2048" {
+		t.Errorf("leaf = %v", leaf)
+	}
+	if leaf["x5tS256Matches"] != true {
+		t.Errorf("leaf.x5tS256Matches = %v, want true", leaf["x5tS256Matches"])
+	}
+	if _, present := certs[1].(map[string]any)["x5tS256Matches"]; present {
+		t.Errorf("thumbprint matches belong on the leaf only")
+	}
+
+	plain, err := decodeJWTJSONMap(t, makeJWT(`{"alg":"HS256"}`, `{"sub":"u1"}`, "sig"), "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, present := plain["certificates"]; present {
+		t.Errorf("certificates must be omitted without x5c")
 	}
 }
