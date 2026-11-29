@@ -17,11 +17,11 @@ them by number.
 | 5 | JWK Set disambiguation by `use` and `alg` | Implemented in 5.8.0 |
 | 6 | Opt-in remote JWKS / OIDC discovery | Won't implement |
 | 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
-| 8 | Native OpenSSH public key support | Implemented (unreleased) |
+| 8 | Native OpenSSH public key support | Implemented in 5.10.0 |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
 | 10 | Token diffing | Open |
 | 11 | SD-JWT (RFC 9901) | Open |
-| 12 | Inspect embedded `x5c` certificate chains | Implemented (unreleased) |
+| 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
 | 13 | JWS / JWE JSON Serialization | Open |
 | 14 | Batch / stream and looping interactive mode | Open |
 | 15 | Security lint / audit mode | Open (product decision) |
@@ -104,7 +104,7 @@ Shipped in 5.9.0 — `layers.go` (`tokenKeys`, `openToken`, `tokenLayer`), `main
 
 ### 8. Native OpenSSH public key support
 
-Implemented, unreleased — `keys.go` (`parseSSHKey`, `sshCryptoKey`), via `golang.org/x/crypto/ssh`
+Shipped in 5.10.0 — `keys.go` (`parseSSHKey`, `sshCryptoKey`), via `golang.org/x/crypto/ssh`
 
 `--key ~/.ssh/id_ed25519.pub` verifies directly. One-line keys,
 `authorized_keys` entries with options, and RFC 4716 armor are read, and the
@@ -142,7 +142,7 @@ stdout**: the verdict goes to stderr and the exit status is nonzero.
 
 ### 12. Inspect embedded `x5c` certificate chains
 
-Implemented, unreleased — `certs.go` (`summarizeX5C`), `output.go` (`printCertificates`), `jsonout.go` (`certificatesJSON`)
+Shipped in 5.10.0 — `certs.go` (`summarizeX5C`), `output.go` (`printCertificates`), `jsonout.go` (`certificatesJSON`)
 
 A header's `x5c` chain is shown in a Certificates section after the header:
 subject, issuer, serial, validity (on the `--at`/`--tz` clock), key, SANs, and
