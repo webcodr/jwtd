@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -17,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/go-jose/go-jose/v4"
+	"golang.org/x/crypto/ssh"
 )
 
 // --- loadKey -----------------------------------------------------------------
@@ -691,78 +693,130 @@ func TestLoadKeyForKID_AcceptsOctJWK(t *testing.T) {
 // back to raw symmetric bytes, anyone who knows the key file's contents could
 // sign an HS256 token that verifies. These formats must fail closed instead.
 
-func TestLoadKey_RejectsSSHPublicKeyFile(t *testing.T) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+func TestLoadKey_SSHPublicKeys(t *testing.T) {
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generating ed25519 key: %v", err)
 	}
+	rsaKey := generateRSAKey(t)
+	edLine := sshAuthorizedLine(t, edPub, "victim@host")
 
 	tests := []struct {
 		name     string
 		contents string
+		inline   bool
+		check    func(t *testing.T, key any)
 	}{
+		{name: "openssh ed25519", contents: edLine + "\n", check: wantEd25519(edPub)},
+		{name: "openssh rsa", contents: sshAuthorizedLine(t, &rsaKey.PublicKey, "") + "\n", check: func(t *testing.T, key any) {
+			if k, ok := key.(*rsa.PublicKey); !ok || !k.Equal(&rsaKey.PublicKey) {
+				t.Errorf("loaded %T, want the RSA public key", key)
+			}
+		}},
+		{name: "openssh ecdsa p256", contents: sshAuthorizedLine(t, &generateECKeyOn(t, elliptic.P256()).PublicKey, "") + "\n", check: wantCurve(elliptic.P256())},
+		{name: "openssh ecdsa p384", contents: sshAuthorizedLine(t, &generateECKeyOn(t, elliptic.P384()).PublicKey, "") + "\n", check: wantCurve(elliptic.P384())},
+		{name: "openssh ecdsa p521", contents: sshAuthorizedLine(t, &generateECKeyOn(t, elliptic.P521()).PublicKey, "") + "\n", check: wantCurve(elliptic.P521())},
 		{
-			name:     "openssh ed25519",
-			contents: sshEd25519PublicKeyLine(pub, "victim@host") + "\n",
+			name:     "authorized_keys with options, comments, and blank lines",
+			contents: "# deploy key\n\n" + `command="/bin/true",no-pty ` + edLine + "\n\n",
+			check:    wantEd25519(edPub),
 		},
 		{
-			name:     "openssh rsa",
-			contents: sshPublicKeyLine("ssh-rsa", []byte("rsa-key-material"), "victim@host") + "\n",
-		},
-		{
-			name:     "openssh ecdsa",
-			contents: sshPublicKeyLine("ecdsa-sha2-nistp256", []byte("ec-key-material"), "") + "\n",
-		},
-		{
-			name:     "security key",
-			contents: sshPublicKeyLine("sk-ssh-ed25519@openssh.com", []byte("sk-key-material"), "") + "\n",
-		},
-		{
-			name:     "certificate",
-			contents: sshPublicKeyLine("ssh-ed25519-cert-v01@openssh.com", []byte("cert-material"), "") + "\n",
-		},
-		{
-			name: "authorized_keys with options",
-			contents: `command="/bin/true",no-pty ` +
-				sshEd25519PublicKeyLine(pub, "victim@host") + "\n",
-		},
-		{
-			name: "rfc4716 armor",
+			name: "rfc4716 armor with a continued header",
 			contents: "---- BEGIN SSH2 PUBLIC KEY ----\n" +
-				"Comment: \"256-bit ED25519\"\n" +
-				base64.StdEncoding.EncodeToString(pub) + "\n" +
+				"Comment: \"256-bit ED25519, \\\n" +
+				"continued\"\n" +
+				wrapAt70(sshBlobBase64(t, edPub)) +
 				"---- END SSH2 PUBLIC KEY ----\n",
+			check: wantEd25519(edPub),
 		},
+		{name: "base64-encoded line passed inline", contents: base64.StdEncoding.EncodeToString([]byte(edLine)), inline: true, check: wantEd25519(edPub)},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := writeTextKeyFile(t, "id_key.pub", tt.contents)
-
-			loaded, err := loadKey(path)
-			if err == nil {
-				t.Fatalf("SSH public key accepted as a %T key", loaded)
+			arg := tt.contents
+			if !tt.inline {
+				arg = writeTextKeyFile(t, "id_key.pub", tt.contents)
 			}
-			if !strings.Contains(err.Error(), "is an SSH public key, which is not supported") {
-				t.Errorf("expected an SSH format error, got: %v", err)
+			key, err := loadKey(arg)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, isSecret := key.([]byte); isSecret {
+				t.Fatalf("SSH public key loaded as an HMAC secret")
+			}
+			tt.check(t, key)
+		})
+	}
+}
+
+func TestLoadKey_RejectsUnsupportedSSHKeys(t *testing.T) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+
+	skBlob := append(append(sshWireString([]byte("sk-ssh-ed25519@openssh.com")), sshWireString(edPub)...), sshWireString([]byte("ssh:"))...)
+	// x/crypto no longer marshals DSA keys, so the ssh-dss blob is built by
+	// hand: the type followed by the p, q, g, and y mpints.
+	dssBlob := sshWireString([]byte("ssh-dss"))
+	for _, mpint := range [][]byte{{0x7f}, {0x7f}, {0x02}, {0x03}} {
+		dssBlob = append(dssBlob, sshWireString(mpint)...)
+	}
+	offCurve := make([]byte, 65)
+	offCurve[0] = 4
+	offCurve[1], offCurve[33] = 1, 1
+	offCurveBlob := append(append(sshWireString([]byte("ecdsa-sha2-nistp256")), sshWireString([]byte("nistp256"))...), sshWireString(offCurve)...)
+
+	tests := []struct {
+		name     string
+		contents string
+		want     string
+	}{
+		{"two keys in one file", sshAuthorizedLine(t, edPub, "a") + "\n" + sshAuthorizedLine(t, otherPub, "b") + "\n", "holds 2 SSH public keys"},
+		{"dsa", "ssh-dss " + base64.StdEncoding.EncodeToString(dssBlob) + "\n", "ssh-dss"},
+		{"malformed line beside a valid key", sshAuthorizedLine(t, edPub, "a") + "\nssh-ed25519 AAAAnotakey\n", "SSH"},
+		{"security key", "sk-ssh-ed25519@openssh.com " + base64.StdEncoding.EncodeToString(skBlob) + "\n", "sk-ssh-ed25519@openssh.com"},
+		{"certificate", sshCertificateLine(t, edPub, edPriv) + "\n", "certificate"},
+		{"off-curve ecdsa point", "ecdsa-sha2-nistp256 " + base64.StdEncoding.EncodeToString(offCurveBlob) + "\n", "SSH"},
+		{"truncated ed25519 blob", sshPublicKeyLine("ssh-ed25519", edPub[:5], "") + "\n", "SSH"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, err := loadKey(writeTextKeyFile(t, "id_key.pub", tt.contents))
+			if err == nil {
+				t.Fatalf("accepted as a %T key", key)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want it to mention %q", err, tt.want)
+			}
+			if strings.Contains(err.Error(), "hmac:") {
+				t.Errorf("an SSH key must never be steered toward hmac:, got: %v", err)
 			}
 		})
 	}
 }
 
-func TestLoadKey_RejectsBase64EncodedSSHPublicKey(t *testing.T) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+func TestLoadKey_OpenSSHPrivateKeyHint(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generating ed25519 key: %v", err)
 	}
-	encoded := base64.StdEncoding.EncodeToString([]byte(sshEd25519PublicKeyLine(pub, "victim@host")))
-
-	loaded, err := loadKey(encoded)
-	if err == nil {
-		t.Fatalf("base64-encoded SSH public key accepted as a %T key", loaded)
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshaling OpenSSH private key: %v", err)
 	}
-	if !strings.Contains(err.Error(), "is an SSH public key, which is not supported") {
-		t.Errorf("expected an SSH format error, got: %v", err)
+	_, err = loadKey(writeTempFile(t, "id_ed25519", pem.EncodeToMemory(block)))
+	if err == nil || !strings.Contains(err.Error(), "is an OpenSSH private key") {
+		t.Fatalf("err = %v, want the OpenSSH private key hint", err)
+	}
+	if strings.Contains(err.Error(), "hmac:") {
+		t.Errorf("a private key must not be steered toward hmac:, got: %v", err)
 	}
 }
 
@@ -1009,4 +1063,114 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			t.Fatalf("expected errEmptyKey, got %v", err)
 		}
 	})
+}
+
+func TestLoadKey_BareSSHWireBlob(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	blob := sshBlobBase64(t, pub)
+
+	// The base64 field of a .pub line on its own, inline and in a file. It
+	// must load as the public key, never be steered toward a symmetric form.
+	for name, arg := range map[string]string{
+		"inline": blob,
+		"file":   writeTextKeyFile(t, "blob.txt", blob+"\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, err := loadKey(arg)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantEd25519(pub)(t, key)
+		})
+	}
+}
+
+func TestLoadKey_SSHTypeComesFromTheKeyNotTheOptions(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	line := `command="echo ssh-dss here" ` + sshAuthorizedLine(t, pub, "") + "\n"
+	key, err := loadKey(writeTextKeyFile(t, "authorized_keys", line))
+	if err != nil {
+		t.Fatalf("a valid ed25519 key with ssh-dss inside an option was rejected: %v", err)
+	}
+	wantEd25519(pub)(t, key)
+}
+
+func TestLoadKey_SSHErrorWording(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	dssBlob := sshWireString([]byte("ssh-dss"))
+	for _, mpint := range [][]byte{{0x7f}, {0x7f}, {0x02}, {0x03}} {
+		dssBlob = append(dssBlob, sshWireString(mpint)...)
+	}
+	skBlob := append(append(sshWireString([]byte("sk-ssh-ed25519@openssh.com")), sshWireString(pub)...), sshWireString([]byte("ssh:"))...)
+	offCurve := make([]byte, 65)
+	offCurve[0] = 4
+	offCurve[1], offCurve[33] = 1, 1
+	offCurveBlob := append(append(sshWireString([]byte("ecdsa-sha2-nistp256")), sshWireString([]byte("nistp256"))...), sshWireString(offCurve)...)
+
+	tests := []struct {
+		name     string
+		contents string
+		want     []string
+		notWant  []string
+	}{
+		{"dsa in rfc4716 armor", "---- BEGIN SSH2 PUBLIC KEY ----\n" + wrapAt70(base64.StdEncoding.EncodeToString(dssBlob)) + "---- END SSH2 PUBLIC KEY ----\n", []string{"ssh-dss (DSA)"}, nil},
+		{"stray line names its line number", sshAuthorizedLine(t, pub, "a") + "\nssh-ed25519 AAAAnotakey\n", []string{"line 2"}, []string{"ignored line"}},
+		{"off-curve point reads once", "ecdsa-sha2-nistp256 " + base64.StdEncoding.EncodeToString(offCurveBlob) + "\n", []string{"(line 1: invalid curve point)"}, []string{"(line 1: is an"}},
+		{"security key article", "sk-ssh-ed25519@openssh.com " + base64.StdEncoding.EncodeToString(skBlob) + "\n", []string{"is a security-key SSH key (sk-ssh-ed25519@openssh.com)"}, []string{"is a sk-"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadKey(writeTextKeyFile(t, "id_key.pub", tt.contents))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("err = %v, want it to contain %q", err, w)
+				}
+			}
+			for _, nw := range tt.notWant {
+				if strings.Contains(err.Error(), nw) {
+					t.Errorf("err = %v, must not contain %q", err, nw)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadKey_OpenSSHPrivateKeyHintCoversDecryption(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshaling OpenSSH private key: %v", err)
+	}
+	_, err = loadKey(writeTempFile(t, "id_ed25519", pem.EncodeToMemory(block)))
+	for _, want := range []string{"to verify a JWS, pass the matching .pub file", "to decrypt a JWE"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
+	}
+}
+
+func TestLoadKey_InlineSSHLineHint(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	_, err = loadKey(sshAuthorizedLine(t, pub, "user@host"))
+	if err == nil || !strings.Contains(err.Error(), "pass the path to its .pub file") {
+		t.Fatalf("err = %v, want a hint to pass the .pub file path", err)
+	}
 }

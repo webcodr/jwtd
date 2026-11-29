@@ -17,7 +17,7 @@ them by number.
 | 5 | JWK Set disambiguation by `use` and `alg` | Implemented in 5.8.0 |
 | 6 | Opt-in remote JWKS / OIDC discovery | Won't implement |
 | 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
-| 8 | Native OpenSSH public key support | Open |
+| 8 | Native OpenSSH public key support | Implemented (unreleased) |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
 | 10 | Token diffing | Open |
 | 11 | SD-JWT (RFC 9901) | Open |
@@ -102,6 +102,27 @@ Shipped in 5.9.0 — `layers.go` (`tokenKeys`, `openToken`, `tokenLayer`), `main
 - **One place for the key rules.** The token is opened once into layers before
   any output, and the human, `--json`, and extraction modes render that chain.
 
+### 8. Native OpenSSH public key support
+
+Implemented, unreleased — `keys.go` (`parseSSHKey`, `sshCryptoKey`), via `golang.org/x/crypto/ssh`
+
+`--key ~/.ssh/id_ed25519.pub` verifies directly. One-line keys,
+`authorized_keys` entries with options, and RFC 4716 armor are read, and the
+key maps to its JWS algorithms:
+
+- `ssh-ed25519` verifies EdDSA.
+- `ssh-rsa` verifies RS*/PS*.
+- `ecdsa-sha2-nistp256/384/521` verify ES256/384/512.
+
+Rules:
+
+- **One key per file.** SSH keys carry no `kid`, so a file with several keys
+  is an error rather than a guess.
+- **Rejected types.** DSA, `sk-` security keys, and certificates are rejected
+  by name. An OpenSSH private key is refused with a pointer to its `.pub` file.
+- **Never an HMAC secret.** The key loads as a real public key, so the
+  symmetric-secret boundary is untouched.
+
 ### 9. Section and claim extraction (`--header`, `--payload`, `--claim`)
 
 Shipped in 5.9.0 — `extract.go` (`extractLayer`, `writeSelected`)
@@ -118,20 +139,6 @@ shell pipelines (`sub=$(jwtd -k pub.pem --claim sub "$TOKEN")`). Formatting:
 
 Every requested check still runs, and **if one fails, nothing is printed to
 stdout**: the verdict goes to stderr and the exit status is nonzero.
-
----
-
-## Real-world verification (medium effort)
-
-### 8. Native OpenSSH public key support
-
-`keys.go` (`isSSHPublicKey`, `unsupportedKeyError`)
-
-`keys.go` already detects OpenSSH public keys and prints a `ssh-keygen -e -m PKCS8`
-conversion hint (which does not support Ed25519 keys). Parsing OpenSSH RSA,
-ECDSA, and Ed25519 public keys natively lets users verify directly against
-`~/.ssh/id_*.pub` while keeping the fail-closed symmetric-secret boundary
-intact.
 
 ---
 

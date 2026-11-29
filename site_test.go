@@ -202,7 +202,7 @@ func TestWebsiteCopyContract(t *testing.T) {
 		"security heading":       `<h2 id="release-security-title">Verifiable releases.</h2>`,
 		"security guidance":      `Release archives and Linux packages are listed in <code>checksums.txt</code>, which is signed with a keyless Cosign bundle. Each archive also includes a Syft SPDX SBOM.`,
 		"symmetric key guidance": `Pass the secret explicitly: <code>hmac:&lt;file&gt;</code> for a file of secret bytes, or <code>raw:&lt;secret&gt;</code> for an inline one.`,
-		"ssh key guidance":       `OpenSSH keys, <code>authorized_keys</code> entries, and RFC 4716 armor are detected and reported with a conversion hint.`,
+		"ssh key guidance":       `OpenSSH public keys work directly`,
 		"footer copy":            `<p>A focused CLI for JWT, JWS, and JWE inspection.</p>`,
 		"json capability":        `<h3>Script with JSON</h3>`,
 		"json workflow":          `<h3>Emit machine-readable JSON</h3>`,

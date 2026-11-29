@@ -260,16 +260,25 @@ The `--key` flag accepts:
 
 - **PEM files**: RSA, EC, or Ed25519 keys (private or public), and X.509 certificates
 - **DER files**: PKCS#1, PKCS#8, SEC 1, or PKIX encoded keys, and X.509 certificates
+- **OpenSSH public keys**: `id_*.pub` files, `authorized_keys` lines, or RFC 4716 armor holding one Ed25519, RSA, or ECDSA key
 - **JWK files**: Single JSON Web Key or JWK Set (the entry matching the token's `kid` is used, disambiguated by `use` and `alg`; the first matching key when the token has no `kid`)
-- **Base64 strings**: Base64 or base64url encoded key material (PEM, DER, certificate, or JWK)
+- **Base64 strings**: Base64 or base64url encoded key material (PEM, DER, certificate, JWK, or an SSH public key, including the bare base64 field of a `.pub` line)
 - **Symmetric key files**: `hmac:<file>` uses the file's bytes as a symmetric key
 - **Literal secrets**: `raw:<secret>` uses the text after the prefix as a symmetric key verbatim
 
-Key detection first honors the `raw:` and `hmac:` prefixes, then tries an existing file path, then standard base64 followed by base64url. File contents and decoded inline data are parsed as JWK/JWK Set, then PEM, then DER keys or X.509 certificates. Base64-encoded key material is decoded the same way whether it arrives inline or in a text file. For signature verification, jwtd extracts the public key from X.509 certificates. For `hmac:` files, trailing newlines are trimmed only when the content is printable ASCII text (with tab, CR, and LF allowed); UTF-8/non-ASCII and other binary files remain byte-exact.
+Key detection first honors the `raw:` and `hmac:` prefixes, then tries an existing file path, then standard base64 followed by base64url. File contents and decoded inline data are parsed as JWK/JWK Set, then PEM, then DER keys or X.509 certificates, then SSH public keys. Base64-encoded key material is decoded the same way whether it arrives inline or in a text file. For signature verification, jwtd extracts the public key from X.509 certificates. For `hmac:` files, trailing newlines are trimmed only when the content is printable ASCII text (with tab, CR, and LF allowed); UTF-8/non-ASCII and other binary files remain byte-exact.
 
-**Symmetric secrets must be explicit.** Key material that does not parse as PEM, DER, JWK, or an X.509 certificate is an error, not a symmetric key. jwtd used to fall back to using such bytes as an HMAC secret, which made any unsupported key format forgeable: a public key is a published value, so anyone who knew its bytes could sign an HS256 token that verified against it. Pass symmetric secrets as `hmac:<file>` or `raw:<secret>` and the failure direction stays closed regardless of what format turns up.
+**Symmetric secrets must be explicit.** Key material that does not parse as PEM, DER, JWK, an X.509 certificate, or an SSH public key is an error, not a symmetric key. jwtd used to fall back to using such bytes as an HMAC secret, which made any unsupported key format forgeable: a public key is a published value, so anyone who knew its bytes could sign an HS256 token that verified against it. Pass symmetric secrets as `hmac:<file>` or `raw:<secret>` and the failure direction stays closed regardless of what format turns up.
 
-SSH public keys (`id_*.pub`, `authorized_keys`, and RFC 4716 armor) are detected and reported with a conversion hint rather than a generic error. Convert RSA and ECDSA keys with `ssh-keygen -e -m PKCS8 -f <key>`. Empty key material is rejected: the empty secret is known to everyone.
+SSH public keys work directly, with no conversion step:
+
+```sh
+jwtd --key ~/.ssh/id_ed25519.pub eyJhbGciOiJFZERTQSIs...
+```
+
+`ssh-ed25519` verifies EdDSA, `ssh-rsa` verifies RS*/PS*, and `ecdsa-sha2-nistp256`/`384`/`521` verify ES256/ES384/ES512. One-line keys, `authorized_keys` entries with options, and RFC 4716 armor are all read. A file must hold exactly one key: SSH keys carry no `kid` to choose by, so a file with several keys (an `authorized_keys` file, or `https://github.com/<user>.keys`) is an error: pass a file holding only the key the token was signed with. DSA, security-key (`sk-`), and certificate entries are rejected, since they cannot verify a JWS. An OpenSSH private key (`~/.ssh/id_ed25519`) is refused with a pointer to its `.pub` file for verification, or to `ssh-keygen -p -m PEM` on a copy for decrypting a JWE with an RSA or ECDSA key. Pass an SSH key as a file path (or base64): a raw `ssh-ed25519 AAAA…` line given inline is refused with a hint to pass the `.pub` file. An SSH key is always loaded as a public key, never as a symmetric secret, so an HS256 token forged with a `.pub` file's bytes reports `Signature: INVALID`.
+
+Empty key material is rejected: the empty secret is known to everyone.
 
 ```sh
 jwtd --key raw:my-hmac-secret eyJhbGciOiJIUzI1NiIs...

@@ -26,6 +26,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/ssh"
 )
 
 // helper to build a JWT from raw JSON header/payload and a signature string.
@@ -700,4 +701,87 @@ func decodeParsedJWEHuman(w io.Writer, tokenStr string, jwe *jose.JSONWebEncrypt
 		return err
 	}
 	return renderLayerHuman(w, newFormatter(), l)
+}
+
+// sshAuthorizedLine renders a standard library public key as an OpenSSH
+// one-line key, the way ssh-keygen writes id_*.pub.
+func sshAuthorizedLine(t *testing.T, pub any, comment string) string {
+	t.Helper()
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("converting to an SSH public key: %v", err)
+	}
+	line := strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(sshPub)), "\n")
+	if comment != "" {
+		line += " " + comment
+	}
+	return line
+}
+
+// sshBlobBase64 returns the base64 SSH wire blob of a public key, as RFC 4716
+// armor carries it.
+func sshBlobBase64(t *testing.T, pub any) string {
+	t.Helper()
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("converting to an SSH public key: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(sshPub.Marshal())
+}
+
+// wrapAt70 breaks base64 into the 70-character lines RFC 4716 armor uses.
+func wrapAt70(s string) string {
+	var b strings.Builder
+	for len(s) > 70 {
+		b.WriteString(s[:70] + "\n")
+		s = s[70:]
+	}
+	b.WriteString(s + "\n")
+	return b.String()
+}
+
+// sshCertificateLine renders an OpenSSH user certificate for pub, self-signed
+// by priv.
+func sshCertificateLine(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey) string {
+	t.Helper()
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("converting to an SSH public key: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("creating SSH signer: %v", err)
+	}
+	cert := &ssh.Certificate{Key: sshPub, CertType: ssh.UserCert, ValidPrincipals: []string{"victim"}, ValidBefore: ssh.CertTimeInfinity}
+	if err := cert.SignCert(rand.Reader, signer); err != nil {
+		t.Fatalf("signing SSH certificate: %v", err)
+	}
+	return strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(cert)), "\n")
+}
+
+func generateECKeyOn(t *testing.T, curve elliptic.Curve) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ECDSA key: %v", err)
+	}
+	return key
+}
+
+func wantEd25519(pub ed25519.PublicKey) func(t *testing.T, key any) {
+	return func(t *testing.T, key any) {
+		t.Helper()
+		if k, ok := key.(ed25519.PublicKey); !ok || !k.Equal(pub) {
+			t.Errorf("loaded %T, want the Ed25519 public key", key)
+		}
+	}
+}
+
+func wantCurve(curve elliptic.Curve) func(t *testing.T, key any) {
+	return func(t *testing.T, key any) {
+		t.Helper()
+		if k, ok := key.(*ecdsa.PublicKey); !ok || k.Curve != curve {
+			t.Errorf("loaded %T, want an ECDSA public key on %s", key, curve.Params().Name)
+		}
+	}
 }
