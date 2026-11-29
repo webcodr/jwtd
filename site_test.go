@@ -203,6 +203,8 @@ func TestWebsiteCopyContract(t *testing.T) {
 		"security guidance":      `Release archives and Linux packages are listed in <code>checksums.txt</code>, which is signed with a keyless Cosign bundle. Each archive also includes a Syft SPDX SBOM.`,
 		"symmetric key guidance": `Pass the secret explicitly: <code>hmac:&lt;file&gt;</code> for a file of secret bytes, or <code>raw:&lt;secret&gt;</code> for an inline one.`,
 		"ssh key guidance":       `OpenSSH public keys work directly`,
+		"x5c capability":         `<h3>Inspect embedded certificates</h3>`,
+		"x5c never trusted":      `The chain is only shown, never used to verify the token`,
 		"footer copy":            `<p>A focused CLI for JWT, JWS, and JWE inspection.</p>`,
 		"json capability":        `<h3>Script with JSON</h3>`,
 		"json workflow":          `<h3>Emit machine-readable JSON</h3>`,
