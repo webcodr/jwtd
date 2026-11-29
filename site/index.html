@@ -360,7 +360,8 @@
             <div>
               <h3>Use established key formats</h3>
               <p>
-                Load PEM, DER, certificates, JWKs, encoded keys, or raw secrets.
+                Load PEM, DER, certificates, JWKs, OpenSSH public keys, encoded
+                keys, or raw secrets.
               </p>
             </div>
           </article>
@@ -1450,6 +1451,36 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               </div>
             </div>
           </article>
+          <article>
+            <div class="usage-number">15</div>
+            <div class="usage-copy">
+              <h3>Inspect embedded certificates</h3>
+              <p>
+                A token whose header carries an <code>x5c</code> chain gets a
+                Certificates section automatically: subject, issuer, validity,
+                key, SANs, and the SHA-256 thumbprint, with
+                <code>x5t#S256</code> checked against the leaf. Under
+                <code>--json</code> the chain is in <code>certificates</code>.
+                It is display only, never used to verify the signature.
+              </p>
+            </div>
+            <div class="command-block">
+              <pre tabindex="0"><code id="x5c-command">jwtd --json eyJhbGciOiJSUzI1NiIs... | jq '.certificates[0]'</code></pre>
+              <div class="command-actions">
+                <button
+                  type="button"
+                  data-copy-target="x5c-command"
+                  aria-label="Copy leaf certificate inspection command"
+                >
+                  Copy</button
+                ><span
+                  class="copy-feedback"
+                  data-copy-feedback
+                  aria-live="polite"
+                ></span>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -1527,6 +1558,23 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
                   type="button"
                   data-copy-target="raw-key-command"
                   aria-label="Copy inline HMAC secret command"
+                >
+                  Copy</button
+                ><span
+                  class="copy-feedback"
+                  data-copy-feedback
+                  aria-live="polite"
+                ></span>
+              </div>
+            </div>
+            <div class="command-block">
+              <p>OpenSSH public key</p>
+              <pre tabindex="0"><code id="ssh-key-command">jwtd --key ~/.ssh/id_ed25519.pub eyJhbGciOiJFZERTQSIs...</code></pre>
+              <div class="command-actions">
+                <button
+                  type="button"
+                  data-copy-target="ssh-key-command"
+                  aria-label="Copy OpenSSH public key command"
                 >
                   Copy</button
                 ><span
