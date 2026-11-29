@@ -1064,3 +1064,113 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadKey_BareSSHWireBlob(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	blob := sshBlobBase64(t, pub)
+
+	// The base64 field of a .pub line on its own, inline and in a file. It
+	// must load as the public key, never be steered toward a symmetric form.
+	for name, arg := range map[string]string{
+		"inline": blob,
+		"file":   writeTextKeyFile(t, "blob.txt", blob+"\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, err := loadKey(arg)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantEd25519(pub)(t, key)
+		})
+	}
+}
+
+func TestLoadKey_SSHTypeComesFromTheKeyNotTheOptions(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	line := `command="echo ssh-dss here" ` + sshAuthorizedLine(t, pub, "") + "\n"
+	key, err := loadKey(writeTextKeyFile(t, "authorized_keys", line))
+	if err != nil {
+		t.Fatalf("a valid ed25519 key with ssh-dss inside an option was rejected: %v", err)
+	}
+	wantEd25519(pub)(t, key)
+}
+
+func TestLoadKey_SSHErrorWording(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	dssBlob := sshWireString([]byte("ssh-dss"))
+	for _, mpint := range [][]byte{{0x7f}, {0x7f}, {0x02}, {0x03}} {
+		dssBlob = append(dssBlob, sshWireString(mpint)...)
+	}
+	skBlob := append(append(sshWireString([]byte("sk-ssh-ed25519@openssh.com")), sshWireString(pub)...), sshWireString([]byte("ssh:"))...)
+	offCurve := make([]byte, 65)
+	offCurve[0] = 4
+	offCurve[1], offCurve[33] = 1, 1
+	offCurveBlob := append(append(sshWireString([]byte("ecdsa-sha2-nistp256")), sshWireString([]byte("nistp256"))...), sshWireString(offCurve)...)
+
+	tests := []struct {
+		name     string
+		contents string
+		want     []string
+		notWant  []string
+	}{
+		{"dsa in rfc4716 armor", "---- BEGIN SSH2 PUBLIC KEY ----\n" + wrapAt70(base64.StdEncoding.EncodeToString(dssBlob)) + "---- END SSH2 PUBLIC KEY ----\n", []string{"ssh-dss (DSA)"}, nil},
+		{"stray line names its line number", sshAuthorizedLine(t, pub, "a") + "\nssh-ed25519 AAAAnotakey\n", []string{"line 2"}, []string{"ignored line"}},
+		{"off-curve point reads once", "ecdsa-sha2-nistp256 " + base64.StdEncoding.EncodeToString(offCurveBlob) + "\n", []string{"(line 1: invalid curve point)"}, []string{"(line 1: is an"}},
+		{"security key article", "sk-ssh-ed25519@openssh.com " + base64.StdEncoding.EncodeToString(skBlob) + "\n", []string{"is a security-key SSH key (sk-ssh-ed25519@openssh.com)"}, []string{"is a sk-"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadKey(writeTextKeyFile(t, "id_key.pub", tt.contents))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("err = %v, want it to contain %q", err, w)
+				}
+			}
+			for _, nw := range tt.notWant {
+				if strings.Contains(err.Error(), nw) {
+					t.Errorf("err = %v, must not contain %q", err, nw)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadKey_OpenSSHPrivateKeyHintCoversDecryption(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshaling OpenSSH private key: %v", err)
+	}
+	_, err = loadKey(writeTempFile(t, "id_ed25519", pem.EncodeToMemory(block)))
+	for _, want := range []string{"to verify a JWS, pass the matching .pub file", "to decrypt a JWE"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to contain %q", err, want)
+		}
+	}
+}
+
+func TestLoadKey_InlineSSHLineHint(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	_, err = loadKey(sshAuthorizedLine(t, pub, "user@host"))
+	if err == nil || !strings.Contains(err.Error(), "pass the path to its .pub file") {
+		t.Fatalf("err = %v, want a hint to pass the .pub file path", err)
+	}
+}

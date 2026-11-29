@@ -98,6 +98,9 @@ func loadKeyForToken(keyStr string, sel keySelector) (any, error) {
 	case keySourceDirectory:
 		return nil, fmt.Errorf("key path %q is a directory, not a key file", keyStr)
 	default:
+		if isSSHPublicKey([]byte(keyStr)) {
+			return nil, errors.New("key looks like an SSH public key line; pass the path to its .pub file instead")
+		}
 		return nil, fmt.Errorf("key is neither a valid file path nor base64-encoded data")
 	}
 }
@@ -179,9 +182,9 @@ func loadInlineKey(keyStr string, sel keySelector) (any, error) {
 // sshKeyError.)
 func unsupportedKeyError(data []byte, subject, symmetricForm string) error {
 	if block, _ := pem.Decode(data); block != nil && block.Type == "OPENSSH PRIVATE KEY" {
-		return fmt.Errorf("%s is an OpenSSH private key, which is not supported; pass the matching .pub public key", subject)
+		return fmt.Errorf("%s is an OpenSSH private key, which is not supported; to verify a JWS, pass the matching .pub file; to decrypt a JWE, convert a copy to PEM (RSA or ECDSA keys: ssh-keygen -p -m PEM -f <copy>)", subject)
 	}
-	return fmt.Errorf("%s is not PEM, DER, JWK, or an X.509 certificate; if it holds a symmetric secret, pass it as %s", subject, symmetricForm)
+	return fmt.Errorf("%s is not PEM, DER, JWK, an X.509 certificate, or an SSH public key; if it holds a symmetric secret, pass it as %s", subject, symmetricForm)
 }
 
 // symmetricKey wraps opaque bytes used as a symmetric secret. Empty key
@@ -274,7 +277,7 @@ func parseSSHKey(data []byte) (any, error) {
 		return sshCryptoKey(keys[0])
 	default:
 		// SSH keys carry no kid to select by, unlike a JWK Set entry.
-		return nil, &sshKeyError{fmt.Sprintf("holds %d SSH public keys; put the key the token was signed with in a file of its own", len(keys))}
+		return nil, &sshKeyError{fmt.Sprintf("holds %d SSH public keys; jwtd needs exactly one, the key the token was signed with", len(keys))}
 	}
 }
 
@@ -300,12 +303,9 @@ func parseSSHPublicKeys(data []byte) ([]ssh.PublicKey, error) {
 			keys = append(keys, key)
 			i = next
 		default:
-			if typ := sshLineKeyType(line); typ == "ssh-dss" {
-				return nil, &sshKeyError{"is an ssh-dss (DSA) SSH key, which cannot verify a JWS: DSA has no JWS algorithm"}
-			}
 			key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
 			if err != nil {
-				return nil, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: %v", err)}
+				return nil, sshLineError(line, i+1)
 			}
 			keys = append(keys, key)
 		}
@@ -328,9 +328,9 @@ func parseRFC4716(lines []string, start int) (ssh.PublicKey, int, error) {
 			if err != nil {
 				return nil, 0, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: RFC 4716 body: %v", err)}
 			}
-			key, err := ssh.ParsePublicKey(blob)
+			key, err := parseSSHBlob(blob)
 			if err != nil {
-				return nil, 0, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: %v", err)}
+				return nil, 0, err
 			}
 			return key, i, nil
 		case continued:
@@ -345,16 +345,67 @@ func parseRFC4716(lines []string, start int) (ssh.PublicKey, int, error) {
 	return nil, 0, &sshKeyError{"is an SSH public key jwtd could not read: RFC 4716 armor has no END line"}
 }
 
-// sshLineKeyType returns the key type named on a one-line key ("ssh-ed25519",
-// after any authorized_keys options), or "".
-func sshLineKeyType(line string) string {
-	for _, field := range strings.Fields(line) {
-		if isSSHKeyType([]byte(field)) {
-			return field
+// sshLineError explains why a one-line key did not parse. The type is taken
+// from the field pair isSSHPublicKey verifies (a key-type word followed by a
+// blob that really opens with that type), never from the first word that looks
+// like a type: an authorized_keys option such as command="... ssh-dss ..." must
+// not decide what the key is.
+func sshLineError(line string, lineNo int) error {
+	fields := strings.Fields(line)
+	for i := 0; i+1 < len(fields); i++ {
+		if isSSHKeyType([]byte(fields[i])) && sshBlobHasType([]byte(fields[i+1]), []byte(fields[i])) {
+			if fields[i] == "ssh-dss" {
+				return errSSHDSA
+			}
+			blob, _ := base64.StdEncoding.DecodeString(fields[i+1])
+			if _, err := ssh.ParsePublicKey(blob); err != nil {
+				return &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read (line %d: %s)", lineNo, sshCause(err))}
+			}
 		}
 	}
-	return ""
+	return &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read (line %d is not a valid SSH public key)", lineNo)}
 }
+
+// isSSHWireBlob reports whether data is a bare SSH wire-format public key: a
+// big-endian length followed by a key-type name jwtd recognizes. A DER key
+// opens with 0x30 and JSON, PEM, and text with printable bytes, so none of them
+// can be mistaken for one.
+func isSSHWireBlob(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	n := binary.BigEndian.Uint32(data[:4])
+	if n == 0 || n > 64 || int(n) > len(data)-4 {
+		return false
+	}
+	return isSSHKeyType(data[4 : 4+n])
+}
+
+// parseSSHBlob parses one SSH wire-format public key. ssh-dss is named by its
+// wire type before parsing, since x/crypto no longer reads DSA at all.
+func parseSSHBlob(blob []byte) (ssh.PublicKey, error) {
+	if len(blob) >= 4 {
+		n := binary.BigEndian.Uint32(blob[:4])
+		if int(n) <= len(blob)-4 && string(blob[4:4+n]) == "ssh-dss" {
+			return nil, errSSHDSA
+		}
+	}
+	key, err := ssh.ParsePublicKey(blob)
+	if err != nil {
+		return nil, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read (%s)", sshCause(err))}
+	}
+	return key, nil
+}
+
+// sshCause renders an x/crypto parse error without the library's "ssh: "
+// prefix, so it reads as part of jwtd's own message.
+func sshCause(err error) string {
+	return strings.TrimPrefix(err.Error(), "ssh: ")
+}
+
+// errSSHDSA names a DSA key, which x/crypto no longer parses and which has no
+// JWS algorithm in any case.
+var errSSHDSA = &sshKeyError{"is an ssh-dss (DSA) SSH key, which cannot verify a JWS: DSA has no JWS algorithm"}
 
 // sshCryptoKey converts a parsed SSH key into the standard library public key
 // jwtd verifies with. Only the types with a JWS algorithm are accepted:
@@ -365,7 +416,7 @@ func sshCryptoKey(k ssh.PublicKey) (any, error) {
 		return nil, &sshKeyError{fmt.Sprintf("is an SSH certificate (%s), which is not supported; pass the plain public key", cert.Type())}
 	}
 	if strings.HasPrefix(k.Type(), "sk-") {
-		return nil, &sshKeyError{fmt.Sprintf("is a %s security-key SSH key, which cannot verify a JWS: its signatures cover authenticator data, not the JWS signing input", k.Type())}
+		return nil, &sshKeyError{fmt.Sprintf("is a security-key SSH key (%s), which cannot verify a JWS: its signatures cover authenticator data, not the JWS signing input", k.Type())}
 	}
 	if cpk, ok := k.(ssh.CryptoPublicKey); ok {
 		switch pub := cpk.CryptoPublicKey().(type) {
@@ -465,9 +516,20 @@ func parseKeyData(data []byte, sel keySelector) (any, error) {
 		return key, nil
 	}
 
-	// Try SSH public keys (id_*.pub, authorized_keys, RFC 4716). They become
-	// standard library public keys, never symmetric secrets, so the key-type
-	// allowlist in verifyLoadedKeySignature applies to them unchanged.
+	// Try SSH public keys (id_*.pub, authorized_keys, RFC 4716, or the bare
+	// wire blob that is the base64 field of a .pub line). They become standard
+	// library public keys, never symmetric secrets, so the key-type allowlist
+	// in verifyLoadedKeySignature applies to them unchanged. The bare blob
+	// matters most: without this it fell through to the "pass it as hmac:"
+	// hint, and following that hint would turn a published key into a
+	// forgeable secret.
+	if isSSHWireBlob(data) {
+		key, err := parseSSHBlob(data)
+		if err != nil {
+			return nil, err
+		}
+		return sshCryptoKey(key)
+	}
 	if isSSHPublicKey(data) {
 		return parseSSHKey(data)
 	}
