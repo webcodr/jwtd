@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -13,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/go-jose/go-jose/v4"
+	"golang.org/x/crypto/ssh"
 )
 
 // errKIDNotFound marks a definitive failure: the material parsed as a JWK Set,
@@ -32,7 +36,27 @@ var errEmptyKey = errors.New("key is empty")
 // mean the bytes were understood, so reinterpreting them can only pick a key
 // the user did not mean.
 func finalKeyError(err error) bool {
-	return errors.Is(err, errKIDNotFound) || errors.Is(err, errEmptyKey)
+	var sshErr *sshKeyError
+	return errors.Is(err, errKIDNotFound) || errors.Is(err, errEmptyKey) || errors.As(err, &sshErr)
+}
+
+// sshKeyError is an SSH public key jwtd recognized but cannot use: several keys
+// in one file, a type with no JWS algorithm, or a malformed blob. It is final:
+// understood-but-unusable material must not be re-read as base64 or reported
+// with the symmetric-secret hint. Its message reads after the subject ("key
+// file \"id.pub\" holds 2 SSH public keys; ..."), which the loader prefixes.
+type sshKeyError struct{ msg string }
+
+func (e *sshKeyError) Error() string { return e.msg }
+
+// withSSHSubject names the input an sshKeyError is about, leaving every other
+// error unchanged.
+func withSSHSubject(err error, subject string) error {
+	var sshErr *sshKeyError
+	if errors.As(err, &sshErr) {
+		return fmt.Errorf("%s %w", subject, err)
+	}
+	return err
 }
 
 // keySelector identifies which entry of a JWK Set matches the token being
@@ -114,7 +138,7 @@ func loadKeyFile(path string, sel keySelector) (any, error) {
 	// not a reason to try base64 or fall through to the unsupported-format
 	// error.
 	if finalKeyError(err) {
-		return nil, err
+		return nil, withSSHSubject(err, fmt.Sprintf("key file %q", path))
 	}
 
 	if isTextKey(data) {
@@ -124,7 +148,7 @@ func loadKeyFile(path string, sel keySelector) (any, error) {
 				return key, nil
 			}
 			if finalKeyError(err) {
-				return nil, err
+				return nil, withSSHSubject(err, fmt.Sprintf("key file %q", path))
 			}
 		}
 	}
@@ -140,7 +164,7 @@ func loadInlineKey(keyStr string, sel keySelector) (any, error) {
 	key, err := parseKeyData(decoded, sel)
 	if err != nil {
 		if finalKeyError(err) {
-			return nil, err
+			return nil, withSSHSubject(err, "inline key")
 		}
 		return nil, unsupportedKeyError(decoded, "inline key", "raw:<secret> or hmac:<file>")
 	}
@@ -148,13 +172,14 @@ func loadInlineKey(keyStr string, sel keySelector) (any, error) {
 }
 
 // unsupportedKeyError explains why key material was rejected and names the
-// explicit form to use for a symmetric secret. SSH keys get their own message
-// because converting them, not re-flagging them, is the fix.
+// explicit form to use for a symmetric secret. An OpenSSH private key gets its
+// own message: the matching .pub file, not hmac:, is the fix, and steering a
+// private key toward a symmetric secret is exactly the wrong advice. (SSH
+// public keys never reach here: they are parsed, or fail with a final
+// sshKeyError.)
 func unsupportedKeyError(data []byte, subject, symmetricForm string) error {
-	if isSSHPublicKey(data) {
-		// ssh-keygen's PKCS8 export covers RSA and ECDSA keys only, so the
-		// hint does not promise it for Ed25519.
-		return fmt.Errorf("%s is an SSH public key, which is not supported; supply it as PEM, DER, or JWK (for RSA and ECDSA keys: ssh-keygen -e -m PKCS8 -f <key>)", subject)
+	if block, _ := pem.Decode(data); block != nil && block.Type == "OPENSSH PRIVATE KEY" {
+		return fmt.Errorf("%s is an OpenSSH private key, which is not supported; pass the matching .pub public key", subject)
 	}
 	return fmt.Errorf("%s is not PEM, DER, JWK, or an X.509 certificate; if it holds a symmetric secret, pass it as %s", subject, symmetricForm)
 }
@@ -233,6 +258,122 @@ func decodeBase64Key(data []byte) ([]byte, bool) {
 		return decoded, true
 	}
 	return nil, false
+}
+
+// parseSSHKey loads the single SSH public key data holds. Every failure is a
+// final sshKeyError.
+func parseSSHKey(data []byte) (any, error) {
+	keys, err := parseSSHPublicKeys(data)
+	if err != nil {
+		return nil, err
+	}
+	switch len(keys) {
+	case 0:
+		return nil, &sshKeyError{"is an SSH public key jwtd could not read"}
+	case 1:
+		return sshCryptoKey(keys[0])
+	default:
+		// SSH keys carry no kid to select by, unlike a JWK Set entry.
+		return nil, &sshKeyError{fmt.Sprintf("holds %d SSH public keys; put the key the token was signed with in a file of its own", len(keys))}
+	}
+}
+
+// parseSSHPublicKeys returns every key in the one-line OpenSSH form (id_*.pub,
+// authorized_keys entries with options) or RFC 4716 armor. Blank lines and #
+// comments are skipped; any other line must be a key that parses. That is
+// stricter than ssh.ParseAuthorizedKey across a whole file, which silently
+// skips lines it cannot read and would let one good key mask a bad one.
+func parseSSHPublicKeys(data []byte) ([]ssh.PublicKey, error) {
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	lines := strings.Split(string(data), "\n")
+	var keys []ssh.PublicKey
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		switch {
+		case line == "" || strings.HasPrefix(line, "#"):
+			continue
+		case strings.HasPrefix(line, "---- BEGIN "):
+			key, next, err := parseRFC4716(lines, i)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, key)
+			i = next
+		default:
+			if typ := sshLineKeyType(line); typ == "ssh-dss" {
+				return nil, &sshKeyError{"is an ssh-dss (DSA) SSH key, which cannot verify a JWS: DSA has no JWS algorithm"}
+			}
+			key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+			if err != nil {
+				return nil, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: %v", err)}
+			}
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+// parseRFC4716 reads the RFC 4716 armor block starting at lines[start] and
+// returns its key and the index of the END line. Header lines are "Tag: value"
+// and continue onto the next line while they end in a backslash; the base64
+// body follows them.
+func parseRFC4716(lines []string, start int) (ssh.PublicKey, int, error) {
+	var body strings.Builder
+	inHeader, continued := true, false
+	for i := start + 1; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		switch {
+		case strings.HasPrefix(line, "---- END "):
+			blob, err := base64.StdEncoding.DecodeString(body.String())
+			if err != nil {
+				return nil, 0, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: RFC 4716 body: %v", err)}
+			}
+			key, err := ssh.ParsePublicKey(blob)
+			if err != nil {
+				return nil, 0, &sshKeyError{fmt.Sprintf("is an SSH public key jwtd could not read: %v", err)}
+			}
+			return key, i, nil
+		case continued:
+			continued = strings.HasSuffix(line, "\\")
+		case inHeader && strings.Contains(line, ":"):
+			continued = strings.HasSuffix(line, "\\")
+		default:
+			inHeader = false
+			body.WriteString(line)
+		}
+	}
+	return nil, 0, &sshKeyError{"is an SSH public key jwtd could not read: RFC 4716 armor has no END line"}
+}
+
+// sshLineKeyType returns the key type named on a one-line key ("ssh-ed25519",
+// after any authorized_keys options), or "".
+func sshLineKeyType(line string) string {
+	for _, field := range strings.Fields(line) {
+		if isSSHKeyType([]byte(field)) {
+			return field
+		}
+	}
+	return ""
+}
+
+// sshCryptoKey converts a parsed SSH key into the standard library public key
+// jwtd verifies with. Only the types with a JWS algorithm are accepted:
+// ssh-rsa (RS*/PS*), ecdsa-sha2-nistp256/384/521 (ES256/384/512), and
+// ssh-ed25519 (EdDSA).
+func sshCryptoKey(k ssh.PublicKey) (any, error) {
+	if cert, ok := k.(*ssh.Certificate); ok {
+		return nil, &sshKeyError{fmt.Sprintf("is an SSH certificate (%s), which is not supported; pass the plain public key", cert.Type())}
+	}
+	if strings.HasPrefix(k.Type(), "sk-") {
+		return nil, &sshKeyError{fmt.Sprintf("is a %s security-key SSH key, which cannot verify a JWS: its signatures cover authenticator data, not the JWS signing input", k.Type())}
+	}
+	if cpk, ok := k.(ssh.CryptoPublicKey); ok {
+		switch pub := cpk.CryptoPublicKey().(type) {
+		case *rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey:
+			return pub, nil
+		}
+	}
+	return nil, &sshKeyError{fmt.Sprintf("is a %s SSH key, which cannot verify a JWS", k.Type())}
 }
 
 // isSSHPublicKey reports whether data holds an SSH public key: either the
@@ -322,6 +463,13 @@ func parseKeyData(data []byte, sel keySelector) (any, error) {
 	// Try raw DER parsing.
 	if key, ok := parseAnyDER(data); ok {
 		return key, nil
+	}
+
+	// Try SSH public keys (id_*.pub, authorized_keys, RFC 4716). They become
+	// standard library public keys, never symmetric secrets, so the key-type
+	// allowlist in verifyLoadedKeySignature applies to them unchanged.
+	if isSSHPublicKey(data) {
+		return parseSSHKey(data)
 	}
 
 	// The rejection is phrased by unsupportedKeyError, which is the single
