@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
@@ -2165,5 +2166,62 @@ func TestRun_EmptyVerifyKeyRejected(t *testing.T) {
 	}
 	if errors.Is(err, errNoToken) {
 		t.Errorf("an empty --verify-key must be rejected before the token is read")
+	}
+}
+
+func TestRun_VerifiesWithOpenSSHPublicKey(t *testing.T) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	rsaKey := generateRSAKey(t)
+	ecKey := generateECKeyOn(t, elliptic.P256())
+	ecToken, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{"sub": "ssh-user"}).SignedString(ecKey)
+	if err != nil {
+		t.Fatalf("signing ES256 JWT: %v", err)
+	}
+
+	tests := []struct {
+		name  string
+		pub   any
+		token string
+	}{
+		{"ed25519", edPub, signJWTWithEd25519(t, edPriv, jwt.MapClaims{"sub": "ssh-user"})},
+		{"rsa", &rsaKey.PublicKey, signJWT(t, rsaKey, jwt.MapClaims{"sub": "ssh-user"})},
+		{"ecdsa p256", &ecKey.PublicKey, ecToken},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			keyPath := writeTextKeyFile(t, "id_key.pub", sshAuthorizedLine(t, tt.pub, "user@host")+"\n")
+			stdout, _, err := runRootCommand(t, "--key", keyPath, tt.token)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(stripANSI(stdout), "Signature: VALID") {
+				t.Errorf("stdout missing a valid verdict:\n%s", stdout)
+			}
+		})
+	}
+}
+
+func TestVerifySignature_RejectsForgedHMACFromSSHPublicKey(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ed25519 key: %v", err)
+	}
+	contents := sshAuthorizedLine(t, pub, "victim@host") + "\n"
+	keyPath := writeTextKeyFile(t, "id_ed25519.pub", contents)
+	// The attacker knows the published .pub file and signs HS256 with its
+	// bytes. The file must load as an Ed25519 public key, whose allowlist
+	// admits only EdDSA, so the forgery is an INVALID verdict.
+	forged := signJWTWithHMAC(t, []byte(strings.TrimRight(contents, "\n")), jwt.MapClaims{"sub": "attacker"})
+
+	var buf bytes.Buffer
+	err = verifySignature(&buf, forged, keyPath)
+	if !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("err = %v, want errInvalidSignature (the key must load and the forgery must fail)", err)
+	}
+	if strings.Contains(stripANSI(buf.String()), "Signature: VALID") {
+		t.Errorf("forged HMAC token reported as valid:\n%s", buf.String())
 	}
 }
