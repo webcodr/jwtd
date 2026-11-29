@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 )
 
 // jwtJSON is the machine-readable form of a decoded JWT. Numbers are preserved
@@ -13,6 +14,7 @@ import (
 // a key was supplied.
 type jwtJSON struct {
 	Header         map[string]any `json:"header"`
+	Certificates   []certJSON     `json:"certificates,omitempty"`
 	Payload        map[string]any `json:"payload"`
 	Signature      string         `json:"signature"`
 	SignatureValid *bool          `json:"signatureValid,omitempty"`
@@ -37,6 +39,7 @@ type jwtJSON struct {
 // ClaimsValid is set on the top-level object only.
 type jweJSON struct {
 	ProtectedHeader  map[string]any `json:"protectedHeader"`
+	Certificates     []certJSON     `json:"certificates,omitempty"`
 	Encrypted        *jweEncrypted  `json:"encrypted,omitempty"`
 	DecryptedPayload *any           `json:"decryptedPayload,omitempty"`
 	Nested           any            `json:"nested,omitempty"`
@@ -96,14 +99,81 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 	return invalid
 }
 
+// certJSON is one x5c entry for --json. Times are RFC 3339 UTC strings:
+// certificate validity is not a claim, so the raw-number rule for claims does
+// not apply. The thumbprint matches are set on the leaf only, and only when the
+// header carries x5t#S256 / x5t. An entry that is not a certificate carries only
+// error; an x5c that is not an array is reported as a single such entry.
+type certJSON struct {
+	Subject          *string  `json:"subject,omitempty"`
+	Issuer           *string  `json:"issuer,omitempty"`
+	SerialNumber     string   `json:"serialNumber,omitempty"`
+	NotBefore        string   `json:"notBefore,omitempty"`
+	NotAfter         string   `json:"notAfter,omitempty"`
+	PublicKey        string   `json:"publicKey,omitempty"`
+	SANs             []string `json:"sans,omitempty"`
+	SHA256Thumbprint string   `json:"sha256Thumbprint,omitempty"`
+	X5tS256Matches   *bool    `json:"x5tS256Matches,omitempty"`
+	X5tMatches       *bool    `json:"x5tMatches,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
+func certificatesJSON(header map[string]any) []certJSON {
+	chain := summarizeX5C(header)
+	if chain == nil {
+		return nil
+	}
+	if chain.Note != "" {
+		return []certJSON{{Error: chain.Note}}
+	}
+	out := make([]certJSON, 0, len(chain.Certs))
+	for i, c := range chain.Certs {
+		if c.Err != "" {
+			out = append(out, certJSON{Error: c.Err})
+			continue
+		}
+		// Pointers, so a decoded certificate always carries subject and issuer,
+		// even when its DN is empty (allowed when the SANs are critical), while
+		// an error entry carries neither.
+		subject, issuer := c.Subject, c.Issuer
+		entry := certJSON{
+			Subject:          &subject,
+			Issuer:           &issuer,
+			SerialNumber:     c.Serial,
+			NotBefore:        c.NotBefore.Format(time.RFC3339),
+			NotAfter:         c.NotAfter.Format(time.RFC3339),
+			PublicKey:        c.PublicKey,
+			SANs:             c.SANs,
+			SHA256Thumbprint: c.SHA256,
+		}
+		if i == 0 {
+			entry.X5tS256Matches = thumbprintMatch(chain.X5tS256)
+			entry.X5tMatches = thumbprintMatch(chain.X5t)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// thumbprintMatch reports a thumbprint comparison for --json, or nil when the
+// header was absent or could not be compared.
+func thumbprintMatch(c *thumbprintCheck) *bool {
+	if c == nil || c.Problem != "" {
+		return nil
+	}
+	match := c.Matches
+	return &match
+}
+
 // layerJSON encodes one layer and, recursively, the token it decrypted to. It
 // returns a *jwtJSON or a *jweJSON.
 func layerJSON(l *tokenLayer) any {
 	if p := l.jws; p != nil {
 		out := &jwtJSON{
-			Header:    p.header,
-			Payload:   map[string]any(p.claims),
-			Signature: p.parts[2],
+			Header:       p.header,
+			Certificates: certificatesJSON(p.header),
+			Payload:      map[string]any(p.claims),
+			Signature:    p.parts[2],
 		}
 		if l.sig != nil {
 			valid := l.sig.valid
@@ -112,7 +182,7 @@ func layerJSON(l *tokenLayer) any {
 		return out
 	}
 
-	out := &jweJSON{ProtectedHeader: l.header}
+	out := &jweJSON{ProtectedHeader: l.header, Certificates: certificatesJSON(l.header)}
 	if !l.decrypted {
 		if parts, ok := jweEncryptedParts(l.jweToken); ok {
 			out.Encrypted = &jweEncrypted{

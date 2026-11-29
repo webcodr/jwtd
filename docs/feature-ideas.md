@@ -21,7 +21,7 @@ them by number.
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
 | 10 | Token diffing | Open |
 | 11 | SD-JWT (RFC 9901) | Open |
-| 12 | Inspect embedded `x5c` certificate chains | Open |
+| 12 | Inspect embedded `x5c` certificate chains | Implemented (unreleased) |
 | 13 | JWS / JWE JSON Serialization | Open |
 | 14 | Batch / stream and looping interactive mode | Open |
 | 15 | Security lint / audit mode | Open (product decision) |
@@ -140,6 +140,20 @@ shell pipelines (`sub=$(jwtd -k pub.pem --claim sub "$TOKEN")`). Formatting:
 Every requested check still runs, and **if one fails, nothing is printed to
 stdout**: the verdict goes to stderr and the exit status is nonzero.
 
+### 12. Inspect embedded `x5c` certificate chains
+
+Implemented, unreleased — `certs.go` (`summarizeX5C`), `output.go` (`printCertificates`), `jsonout.go` (`certificatesJSON`)
+
+A header's `x5c` chain is shown in a Certificates section after the header:
+subject, issuer, serial, validity (on the `--at`/`--tz` clock), key, SANs, and
+the SHA-256 thumbprint in `x5t#S256` form. `x5t#S256`/`x5t` headers are checked
+against the leaf. Under `--json` the chain appears as `certificates`.
+
+- **Never fails a JWS decode.** A malformed entry is shown as such. (A JWE's
+  parser validates `x5c` itself, so a malformed one there is a parse error.)
+- **Display only.** The chain is never used to verify the token, never
+  validated, and `x5u` is never fetched.
+
 ---
 
 ## Deeper token inspection & modern standards (medium–larger effort)
@@ -160,14 +174,6 @@ New parser / renderer
 Decode tilde-separated SD-JWTs (`<issuer-jwt>~<disclosure1>~...~<kb-jwt>`),
 verify `_sd` digest bindings, show which claims were selectively disclosed, and
 render any attached Key Binding JWT.
-
-### 12. Inspect embedded `x5c` certificate chains
-
-`output.go` / `keys.go`
-
-Decode embedded `x5c` X.509 certificates in JWS/JWE headers into readable
-summaries (subject, issuer, validity window, SANs, SHA-256 thumbprint) instead
-of opaque base64 strings — inline or behind a flag such as `--inspect-certs`.
 
 ### 13. JWS / JWE JSON Serialization (RFC 7515 / RFC 7516)
 

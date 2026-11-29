@@ -22,6 +22,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 - Syntax-highlighted JSON output with a consistent color scheme
 - Machine-readable output with `--json` for scripting and piping into tools like `jq`
 - Fully offline: jwtd makes no network requests, so a token never leaves your machine through it
+- Embedded `x5c` certificate chains shown as subject, issuer, validity, key, SANs, and SHA-256 thumbprint, with `x5t#S256`/`x5t` checked against the leaf (display only, never used to verify)
 - Automatic conversion of `iat`, `exp`, `nbf`, `auth_time`, and `updated_at` timestamps to human-readable RFC3339 dates (UTC by default, or `--local`/`--tz`), with `exp`/`nbf` annotated with the time remaining or elapsed (`expires in 14m`, `expired 2h ago`, `not yet valid, in 5m`)
 - Accepts tokens as arguments, from stdin pipes, or via an interactive prompt, stripping optional `Authorization: Bearer ` prefixes and surrounding quotes
 - Colors auto-disable when output is not a TTY, or are controlled explicitly with `--color`
@@ -306,6 +307,29 @@ The JWK Set entry matching the token's `kid` is used, as with a local file. `--v
 
 When a key argument is not an existing file, jwtd notes on stderr which reading it applied — literal secret or base64-decoded — so a value meant one way is never silently used another. Key files are the expected case and stay silent. The note goes to stderr, so piped stdout is unaffected.
 
+### Embedded certificates (x5c)
+
+When a token's header carries an `x5c` certificate chain (Apple App Store notifications, Play Integrity attestations, and the FIDO metadata JWT do), jwtd prints a Certificates section after the header:
+
+```
+Certificates
+  [0] leaf
+    Subject:  CN=api.example.com,O=Demo
+    Issuer:   CN=Demo Root CA
+    Serial:   1a6e8f0382a481aec3030350cd10a8d20c1b75fd
+    Valid:    2026-11-29T19:59:18Z to 2026-12-29T19:59:18Z (expires in 29d)
+    Key:      RSA 2048
+    SANs:     DNS:api.example.com
+    SHA-256:  X9AKjLtw_WgXoGRJD6O2SToheu4dK_GpT4ZVoPH3YIQ
+  [1] root
+    ...
+  x5t#S256: matches the leaf certificate
+```
+
+Validity uses the same clock and timezone as the claim timestamps, so `--at`, `--local`, and `--tz` apply. The SHA-256 thumbprint is in `x5t#S256` form, and the `x5t#S256`/`x5t` headers, when present, are checked against the leaf. In a JWS, an entry that is not a certificate is shown as such and never makes the decode fail. A JWE is stricter: its parser validates `x5c` while reading the protected header, so a JWE with a malformed `x5c` is rejected as a parse error. Under `--json` the chain appears as `certificates`.
+
+**The chain is only displayed, never trusted.** Anyone can embed their own certificate in a token, so jwtd never verifies a signature with a key the token carries: signatures are checked only against `--key`/`--verify-key`. The chain is not validated against a trust store, and `x5u` URLs are never fetched.
+
 ### Machine-readable output
 
 Use `--json` to emit a single JSON object instead of the colored sections, for scripting or piping into tools like `jq`:
@@ -315,7 +339,7 @@ jwtd --json eyJhbGciOiJIUzI1NiIs...
 jwtd --json --key key.pem eyJhbGciOiJSUzI1NiIs... | jq .signatureValid
 ```
 
-A JWT is emitted as `{ "header", "payload", "signature" }`, plus `"signatureValid"` when a key is provided and `"claimsValid"` when claim validation is requested. Timestamps stay as their raw numeric claim values (no RFC3339 conversion) so consumers can do their own date math, and numbers are preserved exactly. A JWE is emitted as `{ "protectedHeader", ... }` with either the encrypted part sizes (no key) or the decrypted payload (with a key). When the decrypted payload is itself a token, `"nested"` holds it in the same shape (with `"signatureValid"` when it was verified), and `"decryptedPayload"` keeps the compact string. `"claimsValid"` always sits on the top-level object. An invalid signature at any depth still prints the JSON and then exits nonzero.
+A JWT is emitted as `{ "header", "payload", "signature" }` (plus `"certificates"` when the header carries `x5c`), plus `"signatureValid"` when a key is provided and `"claimsValid"` when claim validation is requested. Timestamps stay as their raw numeric claim values (no RFC3339 conversion) so consumers can do their own date math, and numbers are preserved exactly. A JWE is emitted as `{ "protectedHeader", ... }` with either the encrypted part sizes (no key) or the decrypted payload (with a key). When the decrypted payload is itself a token, `"nested"` holds it in the same shape (with `"signatureValid"` when it was verified), and `"decryptedPayload"` keeps the compact string. `"claimsValid"` always sits on the top-level object. An invalid signature at any depth still prints the JSON and then exits nonzero.
 
 ### Extract a section or claim
 

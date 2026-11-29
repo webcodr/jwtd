@@ -387,6 +387,17 @@
               </p>
             </div>
           </article>
+          <article>
+            <span>09</span>
+            <div>
+              <h3>Inspect embedded certificates</h3>
+              <p>
+                Read an <code>x5c</code> chain as subject, issuer, validity,
+                key, SANs, and SHA-256 thumbprint, with <code>x5t#S256</code>
+                checked against the leaf.
+              </p>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -1708,6 +1719,20 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               symmetric secret on its own — a public key is a published value,
               so guessing would let anyone who knows it forge a token that
               verified.
+            </p>
+          </details>
+          <details>
+            <summary><h3>Does jwtd trust certificates embedded in a token?</h3></summary>
+            <p>
+              No. When a header carries an <code>x5c</code> chain, jwtd shows
+              each certificate (subject, issuer, validity, key, SANs, and its
+              SHA-256 thumbprint) in a Certificates section and under
+              <code>certificates</code> in <code>--json</code>. The chain is
+              only shown, never used to verify the token: anyone can embed
+              their own certificate, so signatures are checked only against the
+              key you pass with <code>--key</code> or
+              <code>--verify-key</code>. The chain is not validated against a
+              trust store either.
             </p>
           </details>
           <details>

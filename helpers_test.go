@@ -785,3 +785,84 @@ func wantCurve(curve elliptic.Curve) func(t *testing.T, key any) {
 		}
 	}
 }
+
+// testCertChain is a two-certificate x5c chain with fixed validity windows: an
+// RSA-2048 leaf for leaf.example (valid all of 2025), issued by a self-signed
+// ECDSA P-256 root (valid 2024–2034).
+type testCertChain struct {
+	leafDER, rootDER []byte
+	leafKey          *rsa.PrivateKey
+}
+
+func newTestCertChain(t *testing.T, leafCN string) testCertChain {
+	t.Helper()
+	rootKey := generateECKeyOn(t, elliptic.P256())
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "jwtd Test Root"},
+		NotBefore:             time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2034, 1, 1, 0, 0, 0, 0, time.UTC),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("creating root certificate: %v", err)
+	}
+	root, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("parsing root certificate: %v", err)
+	}
+
+	leafKey := generateRSAKey(t)
+	leafTmpl := &x509.Certificate{
+		SerialNumber:   big.NewInt(0x2a),
+		Subject:        pkix.Name{CommonName: leafCN, Organization: []string{"jwtd"}},
+		NotBefore:      time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:       time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		DNSNames:       []string{"leaf.example"},
+		EmailAddresses: []string{"ops@leaf.example"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, root, &leafKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("creating leaf certificate: %v", err)
+	}
+	return testCertChain{leafDER: leafDER, rootDER: rootDER, leafKey: leafKey}
+}
+
+// x5c renders the chain as the header member carries it: standard base64 DER,
+// leaf first.
+func (c testCertChain) x5c() []any {
+	return []any{base64.StdEncoding.EncodeToString(c.leafDER), base64.StdEncoding.EncodeToString(c.rootDER)}
+}
+
+// signJWTWithHeader signs an RS256 JWT with extra header members, such as an
+// x5c chain.
+func signJWTWithHeader(t *testing.T, key *rsa.PrivateKey, header map[string]any, claims jwt.MapClaims) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	for k, v := range header {
+		token.Header[k] = v
+	}
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatalf("signing JWT: %v", err)
+	}
+	return signed
+}
+
+// selfSignedCertDER returns a self-signed RSA certificate built from tmpl, for
+// tests that need unusual subjects, SANs, or validity windows.
+func selfSignedCertDER(t *testing.T, tmpl *x509.Certificate) ([]byte, *rsa.PrivateKey) {
+	t.Helper()
+	key := generateRSAKey(t)
+	if tmpl.SerialNumber == nil {
+		tmpl.SerialNumber = big.NewInt(1)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+	return der, key
+}

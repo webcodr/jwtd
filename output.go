@@ -187,6 +187,9 @@ func renderLayerHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
+	if err := printCertificates(w, summarizeX5C(l.header)); err != nil {
+		return err
+	}
 	if !l.decrypted {
 		return printEncryptedParts(w, l.jweToken)
 	}
@@ -202,6 +205,9 @@ func renderJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		return err
 	}
 	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if err := printCertificates(w, summarizeX5C(p.header)); err != nil {
 		return err
 	}
 	// formatTimestamps rewrites claim values into display strings, so it runs
@@ -233,6 +239,137 @@ func renderJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		return fmt.Errorf("%w: %s", errInvalidSignature, l.sig.reason)
 	}
 	return nil
+}
+
+// printCertificates prints a header's x5c chain as a Certificates section
+// followed by a blank line, or nothing when the header has no x5c. It is
+// display only: the chain is never used to verify the token. Every string that
+// comes from a certificate is terminal-escaped, since the token supplied it.
+func printCertificates(w io.Writer, chain *certChain) error {
+	if chain == nil {
+		return nil
+	}
+	if err := labelStyle.fprintln(w, "Certificates"); err != nil {
+		return err
+	}
+	if chain.Note != "" {
+		if err := dimStyle.fprintf(w, "  %s\n", chain.Note); err != nil {
+			return err
+		}
+	}
+	for i, c := range chain.Certs {
+		if c.Err != "" {
+			// An entry that is not a certificate has no chain position.
+			if err := keyStyle.fprintf(w, "  [%d]\n", i); err != nil {
+				return err
+			}
+			if err := dimStyle.fprintf(w, "    %s\n", escapeCertText(c.Err)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := keyStyle.fprintf(w, "  [%d] %s\n", i, certRole(chain, i)); err != nil {
+			return err
+		}
+		sans := make([]string, len(c.SANs))
+		for j, san := range c.SANs {
+			sans[j] = escapeCertText(san)
+		}
+		lines := [][2]string{
+			{"Subject:", escapeCertText(c.Subject)},
+			{"Issuer:", escapeCertText(c.Issuer)},
+			{"Serial:", c.Serial},
+			{"Valid:", certValidity(c)},
+			{"Key:", c.PublicKey},
+		}
+		if len(sans) > 0 {
+			lines = append(lines, [2]string{"SANs:", strings.Join(sans, ", ")})
+		}
+		lines = append(lines, [2]string{"SHA-256:", c.SHA256})
+		for _, line := range lines {
+			if _, err := fmt.Fprintf(w, "    %-9s %s\n", line[0], line[1]); err != nil {
+				return err
+			}
+		}
+	}
+	// A match is plain text, not the green of a VALID verdict: the header and
+	// the chain both come from the token, so a match says the token is
+	// self-consistent, nothing about whether it can be trusted. A mismatch
+	// stays red, since that inconsistency is worth noticing.
+	for _, m := range []struct {
+		header string
+		check  *thumbprintCheck
+	}{{"x5t#S256", chain.X5tS256}, {"x5t", chain.X5t}} {
+		var err error
+		switch {
+		case m.check == nil:
+			continue
+		case m.check.Problem != "":
+			err = dimStyle.fprintln(w, "  "+m.header+": could not be checked ("+m.check.Problem+")")
+		case m.check.Matches:
+			_, err = fmt.Fprintln(w, "  "+m.header+": matches the leaf certificate")
+		default:
+			err = invalidStyle.fprintln(w, "  "+m.header+": does not match the leaf certificate")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(w)
+	return err
+}
+
+// certRole names a chain position: the first certificate is the leaf, a
+// self-issued last one (beyond the leaf) is the root, and the rest are
+// intermediates. Self-issued is a name comparison, not a validation.
+func certRole(chain *certChain, i int) string {
+	last := len(chain.Certs) - 1
+	switch {
+	case i == 0:
+		return "leaf"
+	case i == last && chain.Certs[i].SelfIssued:
+		return "root"
+	default:
+		return "intermediate"
+	}
+}
+
+// certValidity renders a certificate's validity window in the display timezone,
+// with a note relative to the same clock the claim annotations use, so --at and
+// --tz apply to certificates as they do to exp and nbf.
+func certValidity(c certSummary) string {
+	window := certTime(c.NotBefore) + " to " + certTime(c.NotAfter)
+	now := timeNow()
+	switch {
+	case now.Before(c.NotBefore):
+		return window + " (not yet valid, in " + humanizeSeconds(secondsBetween(c.NotBefore, now)) + ")"
+	case now.After(c.NotAfter):
+		return window + " (expired " + humanizeSeconds(secondsBetween(now, c.NotAfter)) + " ago)"
+	default:
+		return window + " (expires in " + humanizeSeconds(secondsBetween(c.NotAfter, now)) + ")"
+	}
+}
+
+// certTime renders a certificate time in the display timezone, falling back to
+// UTC when the shift would leave RFC 3339's year range, as formatTimestamps does
+// for claims. The RFC 5280 "no well-defined expiration" value,
+// 9999-12-31T23:59:59Z, would otherwise print as year 10000 east of UTC.
+func certTime(t time.Time) string {
+	shifted := t.In(displayLocation)
+	if shifted.Year() < 0 || shifted.Year() > 9999 {
+		shifted = t.UTC()
+	}
+	return shifted.Format(time.RFC3339)
+}
+
+// escapeCertText renders certificate-supplied text on a single line. On top
+// of escapeTerminalText, it escapes the newline and tab that function passes
+// through for multi-line payloads: a subject or SAN containing a newline could
+// otherwise forge whole lines of the Certificates section, such as a SHA-256
+// thumbprint or a "matches the leaf certificate" line.
+func escapeCertText(s string) string {
+	escaped := escapeTerminalText([]byte(s))
+	return strings.NewReplacer("\n", `\x0a`, "\t", `\x09`).Replace(escaped)
 }
 
 // renderNestedHuman prints a token a JWE decrypted to under its own label. It
