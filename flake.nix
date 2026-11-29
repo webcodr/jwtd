@@ -25,7 +25,7 @@
           pname = "jwtd";
           inherit version;
           src = self;
-          vendorHash = "sha256-n8ZDAtbvQ7ynqPuXMurxQbO+WqRDorHjGqMj76QIUNs=";
+          vendorHash = "sha256-ZYGjeToIOnGAsKJWY1LepLP/cyOWVu2/4seCG4iXuio=";
           # Match the release build: strip symbols and stamp main.version.
           ldflags = [
             "-s"
