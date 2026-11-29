@@ -1372,6 +1372,73 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               </div>
             </div>
           </article>
+          <article>
+            <div class="usage-number">14</div>
+            <div class="usage-copy">
+              <h3>Verify against a provider's published keys</h3>
+              <p>
+                jwtd makes no network requests, so let <code>curl</code> fetch
+                the provider's JWK Set and hand it over as a file. Only the key
+                set is downloaded; the token stays on your machine. The entry
+                matching the token's <code>kid</code> is used, and
+                <code>--verify-key</code> takes the same form for encrypted
+                tokens.
+              </p>
+            </div>
+            <div class="usage-commands">
+              <div class="command-block">
+                <p>bash or zsh</p>
+                <pre tabindex="0"><code id="jwks-command">jwtd --key &lt;(curl -fsSL https://issuer.example/.well-known/jwks.json) eyJhbGciOiJSUzI1NiIs...</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="jwks-command"
+                    aria-label="Copy bash or zsh JWKS command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+              <div class="command-block">
+                <p>fish</p>
+                <pre tabindex="0"><code id="jwks-fish-command">jwtd --key (curl -fsSL https://issuer.example/.well-known/jwks.json | psub) eyJhbGciOiJSUzI1NiIs...</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="jwks-fish-command"
+                    aria-label="Copy fish JWKS command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+              <div class="command-block">
+                <p>OIDC discovery (bash or zsh, needs jq)</p>
+                <pre tabindex="0"><code id="jwks-discovery-command">jwtd --key &lt;(curl -fsSL "$(curl -fsSL https://issuer.example/.well-known/openid-configuration | jq -r .jwks_uri)") eyJhbGciOiJSUzI1NiIs...</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="jwks-discovery-command"
+                    aria-label="Copy OIDC discovery JWKS command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -1599,6 +1666,10 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               No. jwtd runs entirely on your machine and makes no network
               requests. Decoding, verification, and decryption all happen
               locally, so the secrets inside a token never leave your terminal.
+              It never fetches keys either: to verify against a provider's
+              published JWK Set, download it with <code>curl</code> and pass it
+              as a file, for example
+              <code>--key &lt;(curl -fsSL https://issuer.example/.well-known/jwks.json)</code>.
             </p>
           </details>
           <details>

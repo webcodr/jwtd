@@ -227,6 +227,8 @@ func TestWebsiteCopyContract(t *testing.T) {
 		"verify key env":         `<code>JWTD_VERIFY_KEY</code> does the same for <code>--verify-key</code>`,
 		"encrypted id token faq": `<summary><h3>How do I check an encrypted OIDC ID token?</h3></summary>`,
 		"single claim faq":       `<summary><h3>Can I print just one claim?</h3></summary>`,
+		"external jwks workflow": `jwtd --key &lt;(curl -fsSL https://issuer.example/.well-known/jwks.json)`,
+		"no key fetching faq":    `It never fetches keys either`,
 	} {
 		if !strings.Contains(normalizedIndex, normalizeMarkup(required)) {
 			t.Errorf("site/index.html is missing refined %s %q", label, required)

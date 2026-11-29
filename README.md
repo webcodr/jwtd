@@ -21,6 +21,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 - `JWTD_KEY` environment variable for default key configuration
 - Syntax-highlighted JSON output with a consistent color scheme
 - Machine-readable output with `--json` for scripting and piping into tools like `jq`
+- Fully offline: jwtd makes no network requests, so a token never leaves your machine through it
 - Automatic conversion of `iat`, `exp`, `nbf`, `auth_time`, and `updated_at` timestamps to human-readable RFC3339 dates (UTC by default, or `--local`/`--tz`), with `exp`/`nbf` annotated with the time remaining or elapsed (`expires in 14m`, `expired 2h ago`, `not yet valid, in 5m`)
 - Accepts tokens as arguments, from stdin pipes, or via an interactive prompt, stripping optional `Authorization: Bearer ` prefixes and surrounding quotes
 - Colors auto-disable when output is not a TTY, or are controlled explicitly with `--color`
@@ -276,6 +277,23 @@ jwtd --key hmac:/path/to/secret.key eyJhbGciOiJIUzI1NiIs...
 ```
 
 Inline key material is visible to other local users through the process list and lands in shell history. Prefer a key file or `JWTD_KEY` for anything sensitive.
+
+### Keys from a provider (JWKS)
+
+jwtd never makes network requests, so it cannot leak a token, and it does not fetch keys either. To verify against a provider's published JWK Set (Auth0, Okta, Cognito, Keycloak, Google, GitHub Actions, and so on), let `curl` download it and hand it to `--key` as a file. Only the key set is downloaded; the token is never sent anywhere.
+
+```sh
+# bash or zsh
+jwtd --key <(curl -fsSL https://issuer.example/.well-known/jwks.json) eyJhbGciOiJSUzI1NiIs...
+
+# fish
+jwtd --key (curl -fsSL https://issuer.example/.well-known/jwks.json | psub) eyJhbGciOiJSUzI1NiIs...
+
+# Resolve jwks_uri through OIDC discovery first (bash or zsh, needs jq)
+jwtd --key <(curl -fsSL "$(curl -fsSL https://issuer.example/.well-known/openid-configuration | jq -r .jwks_uri)") eyJhbGciOiJSUzI1NiIs...
+```
+
+The JWK Set entry matching the token's `kid` is used, as with a local file. `--verify-key` takes the same form for a signed-then-encrypted token, and `JWTD_KEY=<(curl ...)` works too. On Windows, download the set to a file first: `curl.exe -fsSL https://issuer.example/.well-known/jwks.json -o jwks.json`, then pass `--key jwks.json`.
 
 When a key argument is not an existing file, jwtd notes on stderr which reading it applied — literal secret or base64-decoded — so a value meant one way is never silently used another. Key files are the expected case and stay silent. The note goes to stderr, so piped stdout is unaffected.
 

@@ -15,7 +15,7 @@ them by number.
 | 3 | Quiet / check-only mode | Implemented in 5.8.0 |
 | 4 | Local timezone display and OIDC timestamp claims | Implemented in 5.8.0 |
 | 5 | JWK Set disambiguation by `use` and `alg` | Implemented in 5.8.0 |
-| 6 | Opt-in remote JWKS / OIDC discovery | Open |
+| 6 | Opt-in remote JWKS / OIDC discovery | Won't implement |
 | 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
 | 8 | Native OpenSSH public key support | Open |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
@@ -121,20 +121,7 @@ stdout**: the verdict goes to stderr and the exit status is nonzero.
 
 ---
 
-## Real-world verification & JWE workflows (medium effort)
-
-### 6. Opt-in remote JWKS / OIDC discovery (`--jwks` / `--oidc`)
-
-`keys.go`, `main.go`
-
-Verifying tokens from Auth0, Okta, Cognito, Keycloak, Google, or GitHub Actions
-currently requires downloading the provider's JWKS manually first. An explicit
-`--jwks <https-url>` flag — and optionally `--oidc <issuer>` to resolve
-`<issuer>/.well-known/openid-configuration` → `jwks_uri` — removes that step.
-
-**Security constraints:**
-- Strictly opt-in via explicit flags; never auto-follow untrusted `jku` or `iss` URLs from a token (prevents SSRF).
-- HTTPS-only by default, with strict request timeouts and response size caps.
+## Real-world verification (medium effort)
 
 ### 8. Native OpenSSH public key support
 
@@ -208,3 +195,34 @@ Craft test tokens or edit a decoded token's claims and re-sign with a local
 development key. Frequently requested for local dev workflows, though it
 expands `jwtd` beyond a strictly read/inspect/verify/decrypt tool — worth
 weighing against keeping the CLI's focused scope.
+
+---
+
+## Won't implement
+
+### 6. Opt-in remote JWKS / OIDC discovery (`--jwks` / `--oidc`)
+
+**Decision: won't implement.** jwtd contains no network code, and that is a
+guarantee worth more than the convenience: with nothing that opens a
+connection, jwtd can never leak a token, whatever the flags, the token's
+headers (`jku`, `x5u`, `iss`), or a future bug. A remote-key feature would also
+bring its own attack surface (SSRF, TLS policy, timeouts, response-size caps)
+into a tool that has none today.
+
+The workflow is covered without it. `--key` accepts any readable file,
+including a process substitution, so `curl` does the fetching and only the key
+set is downloaded:
+
+```sh
+jwtd --key <(curl -fsSL https://issuer.example/.well-known/jwks.json) "$TOKEN"
+jwtd --key (curl -fsSL https://issuer.example/.well-known/jwks.json | psub) "$TOKEN"   # fish
+```
+
+The README's "Keys from a provider (JWKS)" section and the website document
+this, including OIDC discovery through `jq`.
+
+The original proposal was an explicit `--jwks <https-url>` flag, plus
+optionally `--oidc <issuer>` to resolve
+`<issuer>/.well-known/openid-configuration` → `jwks_uri`, so that tokens from
+Auth0, Okta, Cognito, Keycloak, Google, or GitHub Actions could be verified
+without downloading the JWKS by hand.
