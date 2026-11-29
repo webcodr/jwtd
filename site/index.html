@@ -1467,6 +1467,10 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
             </li>
             <li><strong>X.509</strong><span>Certificate public keys</span></li>
             <li>
+              <strong>OpenSSH</strong
+              ><span>Ed25519, RSA, or ECDSA public keys (id_*.pub)</span>
+            </li>
+            <li>
               <strong>JWK / JWK Set</strong
               ><span
                 >Single keys, or the set entry matching the token's kid
@@ -1709,12 +1713,15 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
           <details>
             <summary><h3>Can I use an SSH public key?</h3></summary>
             <p>
-              Not directly. OpenSSH keys,
-              <code>authorized_keys</code> entries, and RFC 4716 armor are
-              detected and reported with a conversion hint. Convert RSA and
-              ECDSA keys with
-              <code>ssh-keygen -e -m PKCS8 -f &lt;key&gt;</code>, then pass the
-              result.
+              Yes. OpenSSH public keys work directly: pass
+              <code>--key ~/.ssh/id_ed25519.pub</code>, an
+              <code>authorized_keys</code> line, or RFC 4716 armor. Ed25519,
+              RSA, and ECDSA (P-256, P-384, P-521) keys verify EdDSA, RS/PS,
+              and ES signatures. A file must hold exactly one key, since SSH
+              keys carry no <code>kid</code> to choose by. DSA, security-key
+              (<code>sk-</code>), and certificate entries are rejected, and an
+              OpenSSH private key is refused with a pointer to its
+              <code>.pub</code> file.
             </p>
           </details>
           <details>
