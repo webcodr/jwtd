@@ -2,65 +2,122 @@
 
 Feature suggestions for `jwtd`, grounded in the current architecture and its
 fail-closed, single-binary, security-first design. Grouped from quick ergonomic
-wins to larger additions and deliberate scope expansions.
+wins to larger additions and deliberate scope expansions. Items keep their
+numbers once assigned, because design docs under `docs/superpowers/` refer to
+them by number.
+
+## Status
+
+| # | Idea | Status |
+|---|------|--------|
+| 1 | Strip `Authorization: Bearer ` prefix and surrounding quotes | Implemented in 5.8.0 |
+| 2 | Additional claim validation flags | Implemented in 5.8.0 |
+| 3 | Quiet / check-only mode | Implemented in 5.8.0 |
+| 4 | Local timezone display and OIDC timestamp claims | Implemented in 5.8.0 |
+| 5 | JWK Set disambiguation by `use` and `alg` | Implemented in 5.8.0 |
+| 6 | Opt-in remote JWKS / OIDC discovery | Open |
+| 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
+| 8 | Native OpenSSH public key support | Open |
+| 9 | Section and claim extraction | Implemented in 5.9.0 |
+| 10 | Token diffing | Open |
+| 11 | SD-JWT (RFC 9901) | Open |
+| 12 | Inspect embedded `x5c` certificate chains | Open |
+| 13 | JWS / JWE JSON Serialization | Open |
+| 14 | Batch / stream and looping interactive mode | Open |
+| 15 | Security lint / audit mode | Open (product decision) |
+| 16 | Token creation and re-signing | Open (product decision) |
 
 ---
 
-## High-impact daily-driver ergonomics (low effort)
-
-> Status: items 1–5 are implemented (5.8.0).
+## Implemented
 
 ### 1. Strip `Authorization: Bearer ` prefix and surrounding quotes
 
-`main.go` (`sanitizeToken`)
+Shipped in 5.8.0 — `main.go` (`sanitizeToken`)
 
-`sanitizeToken` currently strips whitespace only, so pasting
-`Authorization: Bearer eyJ...`, `Bearer eyJ...`, or `"eyJ..."` from browser
-DevTools, `curl -v`, or logs fails as malformed. Stripping an optional
-case-insensitive `Authorization:` / `Bearer` prefix and matching surrounding
-quotes removes a common copy-paste paper cut with zero risk to valid compact
-tokens.
+Tokens pasted from browser DevTools, `curl -v`, or logs decode directly: an
+optional case-insensitive `Authorization:` / `Bearer ` prefix and matching
+surrounding single or double quotes are stripped, along with all whitespace.
+Prefix-only input such as `Authorization: Bearer` is still rejected as
+`no token provided`.
 
 ### 2. Additional claim validation flags
 
-`claims.go` (`claimChecks`, `validateClaimsSet`)
+Shipped in 5.8.0 — `claims.go` (`claimChecks`, `validateClaimsSet`), `main.go`
 
-Claim validation currently supports `--verify-claims`, `--aud`, and `--iss`
-with zero clock-skew leeway. Several high-value options are already supported by
-`golang-jwt/jwt/v5` or hook directly into existing helpers:
+Alongside `--verify-claims`, `--aud`, and `--iss`:
 
-- `--leeway <duration>` (e.g. `30s`) for clock skew (`jwt.WithLeeway`)
-- `--sub <subject>` to assert the `sub` claim (`jwt.WithSubject`)
-- `--require-exp` to fail when `exp` is absent (`jwt.WithExpirationRequired`)
-- `--alg <alg>` to pin the expected JWS/JWE algorithm (e.g. reject `RS256` when only `EdDSA` is allowed)
-- `--at <rfc3339|unix>` to evaluate `exp`/`nbf` at a specific historical or future timestamp (hooks straight into `timeNow` in `output.go` for debugging incident logs)
+- `--sub <subject>` requires an exact `sub` match.
+- `--leeway <duration>` (e.g. `30s`) tolerates clock skew on `exp`/`nbf`. A
+  non-zero leeway implies `--verify-claims`.
+- `--require-exp` fails when `exp` is absent.
+- `--alg <alg>` pins the outermost `alg` header and fails closed before any key
+  is loaded.
+- `--at <rfc3339|unix>` evaluates timestamps and claim validity at a given
+  instant, through the same `timeNow` clock the display annotations use.
 
 ### 3. Quiet / check-only mode (`-q` / `--quiet`)
 
-`main.go`
+Shipped in 5.8.0 — `main.go`
 
-Suppress stdout and rely solely on the exit code for scripting and CI checks
-(e.g. `jwtd -q -k pub.pem --verify-claims "$TOKEN"`).
+`-q` discards stdout while keeping exit codes and stderr diagnostics, for
+scripting and CI checks (e.g. `jwtd -q -k pub.pem --verify-claims "$TOKEN"`).
 
 ### 4. Local timezone display and additional OIDC timestamp claims
 
-`output.go` (`representableTime`, `isTimestampClaim`)
+Shipped in 5.8.0 — `output.go` (`formatTimestamps`, `isTimestampClaim`), `main.go` (`resolveDisplayLocation`)
 
-`representableTime` always renders UTC, and `isTimestampClaim` only annotates
-`iat`, `exp`, and `nbf`. Adding an opt-in `--local` / `--tz` flag for local
-time display and recognizing OIDC timestamp claims (`auth_time`, optionally
-`updated_at`) makes human inspection easier without touching `--json` output.
+`--local` shows timestamps in the system timezone and `--tz <IANA-zone>` in a
+named one (backed by embedded `time/tzdata`); the default stays UTC. `auth_time`
+and `updated_at` are formatted alongside `iat`, `exp`, and `nbf`. `--json` keeps
+raw numeric timestamps.
 
 ### 5. JWK Set disambiguation by `use` and `alg`
 
-`keys.go` (`parseJWK`)
+Shipped in 5.8.0 — `keys.go` (`selectJWK`, `narrowJWKs`, `keySelector`)
 
-When multiple entries in a JWK Set share a `kid` (for example, one with
-`use: "sig"` and another with `use: "enc"`, or different `alg` values),
-`parseJWK` currently selects `matches[0]`. Filtering matching entries by `use`
-(`sig` for JWS, `enc` for JWE) and header `alg` before falling back to the
-first match prevents avoidable key-selection mismatches against real-world IdP
-JWK Sets.
+When several JWK Set entries share a `kid`, or the token names none, the
+candidates are narrowed by the expected `use` (`sig` for JWS, `enc` for JWE)
+and the header `alg` before falling back to the first match. A `kid` that
+matches nothing is still an error.
+
+### 7. Separate decryption and verification keys for nested tokens (JWE → JWS)
+
+Shipped in 5.9.0 — `layers.go` (`tokenKeys`, `openToken`, `tokenLayer`), `main.go`
+
+- **Two keys.** `--verify-key` / `JWTD_VERIFY_KEY` verifies JWS signatures at
+  any depth, while `--key` decrypts every JWE layer, so a signed-then-encrypted
+  token (such as an encrypted OIDC ID token) is checked end to end.
+  - Without a verification key, `--key` is offered for verification as before.
+  - A stderr note points to `--verify-key` when that fallback leaves a nested
+    signature unchecked or invalid.
+- **An explicit `--verify-key` is never skipped.** If it cannot be used, or no
+  signature is reached, the command fails, and an empty value is rejected. An
+  unused `JWTD_VERIFY_KEY` only produces a note.
+- **Claim validation** applies to the innermost claims set: a nested JWS's
+  claims, or a decrypted JSON payload. Claims that cannot be reached are
+  `Claims: INVALID`.
+- **`--json`** for a JWE gains `nested` (the inner token, with its own
+  `signatureValid`) and `claimsValid`.
+- **One place for the key rules.** The token is opened once into layers before
+  any output, and the human, `--json`, and extraction modes render that chain.
+
+### 9. Section and claim extraction (`--header`, `--payload`, `--claim`)
+
+Shipped in 5.9.0 — `extract.go` (`extractLayer`, `writeSelected`)
+
+`--header`, `--payload`, and `--claim <name>` print one part of a token for
+shell pipelines (`sub=$(jwtd -k pub.pem --claim sub "$TOKEN")`). Formatting:
+
+- String claims print bare (like `jq -r`, escaped for the terminal).
+- Other values print as compact JSON, and `--json` JSON-encodes everything.
+- Claim names are top-level and taken literally, so a name containing dots is
+  not read as a path.
+- For a token nested inside a JWE, `--payload` and `--claim` read the innermost
+  token.
+
+Every requested check still runs, and **if one fails, nothing is printed to
+stdout**: the verdict goes to stderr and the exit status is nonzero.
 
 ---
 
@@ -79,24 +136,6 @@ currently requires downloading the provider's JWKS manually first. An explicit
 - Strictly opt-in via explicit flags; never auto-follow untrusted `jku` or `iss` URLs from a token (prevents SSRF).
 - HTTPS-only by default, with strict request timeouts and response size caps.
 
-### 7. Separate decryption and verification keys for nested tokens (JWE → JWS)
-
-> Status: implemented (`layers.go`, `--verify-key`/`JWTD_VERIFY_KEY`). Claim
-> validation and extraction read the innermost claims set; `--json` gains
-> `nested`.
-
-`jwe.go`, `output.go` (`printDecryptedPayload`, `renderNested`), `main.go`
-
-Currently `printDecryptedPayload` forwards the outer `--key` to any nested
-token, and `main.go` skips `--verify-claims` / `--aud` / `--iss` on JWEs. In
-practice, signed-then-encrypted tokens (such as encrypted OIDC ID tokens) are
-decrypted with the recipient's private key and verified with the issuer's
-public key.
-
-Adding a dedicated `--verify-key` (or `--decrypt-key`) flag and applying claim
-validation to decrypted nested JWTs would make JWE+JWS support end-to-end
-complete.
-
 ### 8. Native OpenSSH public key support
 
 `keys.go` (`isSSHPublicKey`, `unsupportedKeyError`)
@@ -106,17 +145,6 @@ conversion hint (which does not support Ed25519 keys). Parsing OpenSSH RSA,
 ECDSA, and Ed25519 public keys natively lets users verify directly against
 `~/.ssh/id_*.pub` while keeping the fail-closed symmetric-secret boundary
 intact.
-
-### 9. Section and claim extraction (`--header`, `--payload`, `--claim`)
-
-> Status: implemented (`extract.go`). A failing requested check withholds the
-> value from stdout. `--claim` on a token nested inside a JWE waits for #7.
-
-`main.go`, `jsonout.go`
-
-Allow printing a single section or extracting a specific claim value directly
-(e.g. `jwtd --claim sub "$TOKEN"` or `jwtd --payload "$TOKEN"`) for quick shell
-pipelines when `jq` is unavailable or unnecessary.
 
 ---
 
