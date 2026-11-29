@@ -105,8 +105,8 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 // header carries x5t#S256 / x5t. An entry that is not a certificate carries only
 // error; an x5c that is not an array is reported as a single such entry.
 type certJSON struct {
-	Subject          string   `json:"subject,omitempty"`
-	Issuer           string   `json:"issuer,omitempty"`
+	Subject          *string  `json:"subject,omitempty"`
+	Issuer           *string  `json:"issuer,omitempty"`
 	SerialNumber     string   `json:"serialNumber,omitempty"`
 	NotBefore        string   `json:"notBefore,omitempty"`
 	NotAfter         string   `json:"notAfter,omitempty"`
@@ -132,9 +132,13 @@ func certificatesJSON(header map[string]any) []certJSON {
 			out = append(out, certJSON{Error: c.Err})
 			continue
 		}
+		// Pointers, so a decoded certificate always carries subject and issuer,
+		// even when its DN is empty (allowed when the SANs are critical), while
+		// an error entry carries neither.
+		subject, issuer := c.Subject, c.Issuer
 		entry := certJSON{
-			Subject:          c.Subject,
-			Issuer:           c.Issuer,
+			Subject:          &subject,
+			Issuer:           &issuer,
 			SerialNumber:     c.Serial,
 			NotBefore:        c.NotBefore.Format(time.RFC3339),
 			NotAfter:         c.NotAfter.Format(time.RFC3339),
@@ -143,12 +147,22 @@ func certificatesJSON(header map[string]any) []certJSON {
 			SHA256Thumbprint: c.SHA256,
 		}
 		if i == 0 {
-			entry.X5tS256Matches = chain.X5tS256Match
-			entry.X5tMatches = chain.X5tMatch
+			entry.X5tS256Matches = thumbprintMatch(chain.X5tS256)
+			entry.X5tMatches = thumbprintMatch(chain.X5t)
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// thumbprintMatch reports a thumbprint comparison for --json, or nil when the
+// header was absent or could not be compared.
+func thumbprintMatch(c *thumbprintCheck) *bool {
+	if c == nil || c.Problem != "" {
+		return nil
+	}
+	match := c.Matches
+	return &match
 }
 
 // layerJSON encodes one layer and, recursively, the token it decrypted to. It

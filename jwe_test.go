@@ -1044,3 +1044,16 @@ func TestDecodeAndPrintJWE_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 		t.Errorf("json output missing decrypted payload:\n%s", jsonBuf.String())
 	}
 }
+
+// go-jose validates x5c itself while parsing a JWE, so unlike a JWS, a JWE
+// whose protected header carries a malformed x5c does not decode. This pins
+// that behaviour so the documentation stays accurate.
+func TestDecodeJWE_MalformedX5CIsAParseError(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RSA-OAEP","enc":"A256GCM","x5c":["AAAA"]}`))
+	token := header + ".AAAA.AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA"
+	var buf bytes.Buffer
+	err := decodeAndPrintJWE(&buf, token, "")
+	if err == nil || !strings.Contains(err.Error(), "x5c") {
+		t.Fatalf("err = %v, want go-jose's x5c parse error", err)
+	}
+}

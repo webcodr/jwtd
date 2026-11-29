@@ -326,7 +326,7 @@ Certificates
   x5t#S256: matches the leaf certificate
 ```
 
-Validity uses the same clock and timezone as the claim timestamps, so `--at`, `--local`, and `--tz` apply. The SHA-256 thumbprint is in `x5t#S256` form, and the `x5t#S256`/`x5t` headers, when present, are checked against the leaf. An entry that is not a certificate is shown as such and never makes the decode fail. Under `--json` the chain appears as `certificates`.
+Validity uses the same clock and timezone as the claim timestamps, so `--at`, `--local`, and `--tz` apply. The SHA-256 thumbprint is in `x5t#S256` form, and the `x5t#S256`/`x5t` headers, when present, are checked against the leaf. In a JWS, an entry that is not a certificate is shown as such and never makes the decode fail. A JWE is stricter: its parser validates `x5c` while reading the protected header, so a JWE with a malformed `x5c` is rejected as a parse error. Under `--json` the chain appears as `certificates`.
 
 **The chain is only displayed, never trusted.** Anyone can embed their own certificate in a token, so jwtd never verifies a signature with a key the token carries: signatures are checked only against `--key`/`--verify-key`. The chain is not validated against a trust store, and `x5u` URLs are never fetched.
 

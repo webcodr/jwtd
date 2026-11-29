@@ -258,24 +258,32 @@ func printCertificates(w io.Writer, chain *certChain) error {
 		}
 	}
 	for i, c := range chain.Certs {
-		if err := keyStyle.fprintf(w, "  [%d] %s\n", i, certRole(chain, i)); err != nil {
-			return err
-		}
 		if c.Err != "" {
-			if err := dimStyle.fprintf(w, "    %s\n", escapeTerminalText([]byte(c.Err))); err != nil {
+			// An entry that is not a certificate has no chain position.
+			if err := keyStyle.fprintf(w, "  [%d]\n", i); err != nil {
+				return err
+			}
+			if err := dimStyle.fprintf(w, "    %s\n", escapeCertText(c.Err)); err != nil {
 				return err
 			}
 			continue
 		}
+		if err := keyStyle.fprintf(w, "  [%d] %s\n", i, certRole(chain, i)); err != nil {
+			return err
+		}
+		sans := make([]string, len(c.SANs))
+		for j, san := range c.SANs {
+			sans[j] = escapeCertText(san)
+		}
 		lines := [][2]string{
-			{"Subject:", escapeTerminalText([]byte(c.Subject))},
-			{"Issuer:", escapeTerminalText([]byte(c.Issuer))},
+			{"Subject:", escapeCertText(c.Subject)},
+			{"Issuer:", escapeCertText(c.Issuer)},
 			{"Serial:", c.Serial},
 			{"Valid:", certValidity(c)},
 			{"Key:", c.PublicKey},
 		}
-		if len(c.SANs) > 0 {
-			lines = append(lines, [2]string{"SANs:", escapeTerminalText([]byte(strings.Join(c.SANs, ", ")))})
+		if len(sans) > 0 {
+			lines = append(lines, [2]string{"SANs:", strings.Join(sans, ", ")})
 		}
 		lines = append(lines, [2]string{"SHA-256:", c.SHA256})
 		for _, line := range lines {
@@ -284,18 +292,26 @@ func printCertificates(w io.Writer, chain *certChain) error {
 			}
 		}
 	}
+	// A match is plain text, not the green of a VALID verdict: the header and
+	// the chain both come from the token, so a match says the token is
+	// self-consistent, nothing about whether it can be trusted. A mismatch
+	// stays red, since that inconsistency is worth noticing.
 	for _, m := range []struct {
 		header string
-		match  *bool
-	}{{"x5t#S256", chain.X5tS256Match}, {"x5t", chain.X5tMatch}} {
-		if m.match == nil {
+		check  *thumbprintCheck
+	}{{"x5t#S256", chain.X5tS256}, {"x5t", chain.X5t}} {
+		var err error
+		switch {
+		case m.check == nil:
 			continue
+		case m.check.Problem != "":
+			err = dimStyle.fprintln(w, "  "+m.header+": could not be checked ("+m.check.Problem+")")
+		case m.check.Matches:
+			_, err = fmt.Fprintln(w, "  "+m.header+": matches the leaf certificate")
+		default:
+			err = invalidStyle.fprintln(w, "  "+m.header+": does not match the leaf certificate")
 		}
-		if *m.match {
-			if err := validStyle.fprintln(w, "  "+m.header+": matches the leaf certificate"); err != nil {
-				return err
-			}
-		} else if err := invalidStyle.fprintln(w, "  "+m.header+": does not match the leaf certificate"); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -322,7 +338,7 @@ func certRole(chain *certChain, i int) string {
 // with a note relative to the same clock the claim annotations use, so --at and
 // --tz apply to certificates as they do to exp and nbf.
 func certValidity(c certSummary) string {
-	window := c.NotBefore.In(displayLocation).Format(time.RFC3339) + " to " + c.NotAfter.In(displayLocation).Format(time.RFC3339)
+	window := certTime(c.NotBefore) + " to " + certTime(c.NotAfter)
 	now := timeNow()
 	switch {
 	case now.Before(c.NotBefore):
@@ -332,6 +348,28 @@ func certValidity(c certSummary) string {
 	default:
 		return window + " (expires in " + humanizeSeconds(secondsBetween(c.NotAfter, now)) + ")"
 	}
+}
+
+// certTime renders a certificate time in the display timezone, falling back to
+// UTC when the shift would leave RFC 3339's year range, as formatTimestamps does
+// for claims. The RFC 5280 "no well-defined expiration" value,
+// 9999-12-31T23:59:59Z, would otherwise print as year 10000 east of UTC.
+func certTime(t time.Time) string {
+	shifted := t.In(displayLocation)
+	if shifted.Year() < 0 || shifted.Year() > 9999 {
+		shifted = t.UTC()
+	}
+	return shifted.Format(time.RFC3339)
+}
+
+// escapeCertText renders certificate-supplied text on a single line. On top
+// of escapeTerminalText, it escapes the newline and tab that function passes
+// through for multi-line payloads: a subject or SAN containing a newline could
+// otherwise forge whole lines of the Certificates section, such as a SHA-256
+// thumbprint or a "matches the leaf certificate" line.
+func escapeCertText(s string) string {
+	escaped := escapeTerminalText([]byte(s))
+	return strings.NewReplacer("\n", `\x0a`, "\t", `\x09`).Replace(escaped)
 }
 
 // renderNestedHuman prints a token a JWE decrypted to under its own label. It

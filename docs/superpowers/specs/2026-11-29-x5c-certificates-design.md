@@ -57,6 +57,10 @@ Store server notifications, Play Integrity attestations, and the FIDO MDS blob.
   base64, or not a certificate, shows as `[n] not a certificate: <reason>`. An
   `x5c` that is not an array of strings gets a one-line note. Decoding never
   failed because of header content before, and must not start now.
+  *Correction after review:* this holds for a JWS. go-jose validates `x5c`
+  while parsing a JWE's protected header, and it already did before this
+  feature, so a JWE with a malformed `x5c` is a parse error. The docs say so,
+  and a test pins it.
 - **Certificate text must never reach the terminal raw.** Subject, issuer,
   and SAN strings come from the token, so they go through `escapeTerminalText`.
 

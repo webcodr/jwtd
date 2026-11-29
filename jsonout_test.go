@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/golang-jwt/jwt/v5"
@@ -370,5 +372,30 @@ func TestDecodeJWTJSON_Certificates(t *testing.T) {
 	}
 	if _, present := plain["certificates"]; present {
 		t.Errorf("certificates must be omitted without x5c")
+	}
+}
+
+func TestDecodeJWTJSON_CertificateEdgeCases(t *testing.T) {
+	der, key := selfSignedCertDER(t, &x509.Certificate{
+		DNSNames:  []string{"no-subject.example"},
+		NotBefore: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:  time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	out, err := decodeJWTJSONMap(t, signJWTWithHeader(t, key, map[string]any{"x5c": []any{base64.StdEncoding.EncodeToString(der)}}, jwt.MapClaims{"sub": "u1"}), "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	leaf := out["certificates"].([]any)[0].(map[string]any)
+	if _, ok := leaf["subject"]; !ok {
+		t.Errorf("a decoded certificate must always carry subject, even when empty: %v", leaf)
+	}
+
+	out, err = decodeJWTJSONMap(t, signJWTWithHeader(t, key, map[string]any{"x5c": []any{}}, jwt.MapClaims{"sub": "u1"}), "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	certs, ok := out["certificates"].([]any)
+	if !ok || len(certs) != 1 || certs[0].(map[string]any)["error"] != "x5c is empty" {
+		t.Errorf("certificates = %v, want the empty-x5c note in both modes", out["certificates"])
 	}
 }

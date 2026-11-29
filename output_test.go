@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fatih/color"
 	"strings"
 	"testing"
 	"time"
@@ -933,5 +936,127 @@ func TestRenderCertificates_NestedJWE(t *testing.T) {
 	nested := strings.Index(out, "Decrypted Payload (nested JWT)")
 	if nested < 0 || !strings.Contains(out[nested:], "[0] leaf") {
 		t.Errorf("want the nested token's certificates inside the nested section:\n%s", out)
+	}
+}
+
+// certificatesSection returns the stripped Certificates section of a render.
+func certificatesSection(t *testing.T, out string) string {
+	t.Helper()
+	start := strings.Index(out, "Certificates")
+	end := strings.Index(out, "Payload")
+	if start < 0 || end < start {
+		t.Fatalf("no Certificates section before Payload:\n%s", out)
+	}
+	return out[start:end]
+}
+
+func TestRenderCertificates_NewlineCannotForgeLines(t *testing.T) {
+	der, key := selfSignedCertDER(t, &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "evil\n  x5t#S256: matches the leaf certificate"},
+		DNSNames:  []string{"a.example\n    SHA-256:  fake"},
+		NotBefore: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:  time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	token := signJWTWithHeader(t, key, map[string]any{"x5c": []any{base64.StdEncoding.EncodeToString(der)}}, jwt.MapClaims{"sub": "u1"})
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	section := certificatesSection(t, out)
+	var thumbprints int
+	for _, line := range strings.Split(section, "\n") {
+		if strings.HasPrefix(line, "    SHA-256:") {
+			thumbprints++
+		}
+		if strings.HasPrefix(line, "  x5t#S256:") {
+			t.Errorf("certificate text forged a thumbprint-match line:\n%s", section)
+		}
+	}
+	if thumbprints != 1 {
+		t.Errorf("found %d SHA-256 lines for one certificate, want 1:\n%s", thumbprints, section)
+	}
+}
+
+func TestRenderCertificates_FarFutureNotAfterInEastTimezone(t *testing.T) {
+	prev := displayLocation
+	loc, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("loading location: %v", err)
+	}
+	displayLocation = loc
+	t.Cleanup(func() { displayLocation = prev })
+
+	der, key := selfSignedCertDER(t, &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "forever"},
+		NotBefore: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:  time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+	})
+	token := signJWTWithHeader(t, key, map[string]any{"x5c": []any{base64.StdEncoding.EncodeToString(der)}}, jwt.MapClaims{"sub": "u1"})
+	out, err := renderTokenHuman(t, token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	section := certificatesSection(t, out)
+	if strings.Contains(section, "10000-") || !strings.Contains(section, "9999-12-31T23:59:59Z") {
+		t.Errorf("want a year-9999 notAfter to fall back to UTC rather than overflow:\n%s", section)
+	}
+}
+
+func TestRenderCertificates_EdgeCases(t *testing.T) {
+	chain := newTestCertChain(t, "leaf.example")
+	key := generateRSAKey(t)
+	tests := []struct {
+		name    string
+		header  map[string]any
+		want    []string
+		notWant []string
+	}{
+		{"empty x5c", map[string]any{"x5c": []any{}}, []string{"x5c is empty"}, nil},
+		{"undecodable middle entry has no role", map[string]any{"x5c": []any{chain.x5c()[0], "AAAA", chain.x5c()[1]}}, []string{"  [1]\n"}, []string{"[1] intermediate"}},
+		{"thumbprint against an undecodable leaf", map[string]any{"x5c": []any{"AAAA"}, "x5t#S256": "abc"}, []string{"x5t#S256: could not be checked"}, nil},
+		{"non-string thumbprint", map[string]any{"x5c": chain.x5c(), "x5t": 42}, []string{"x5t: could not be checked"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := renderTokenHuman(t, signJWTWithHeader(t, key, tt.header, jwt.MapClaims{"sub": "u1"}), tokenKeys{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			section := certificatesSection(t, out)
+			for _, w := range tt.want {
+				if !strings.Contains(section, w) {
+					t.Errorf("section missing %q:\n%s", w, section)
+				}
+			}
+			for _, nw := range tt.notWant {
+				if strings.Contains(section, nw) {
+					t.Errorf("section must not contain %q:\n%s", nw, section)
+				}
+			}
+		})
+	}
+}
+
+func TestRenderCertificates_MatchIsNotStyledAsAVerdict(t *testing.T) {
+	disableColorPrev := color.NoColor
+	color.NoColor = false
+	t.Cleanup(func() { color.NoColor = disableColorPrev })
+
+	chain := newTestCertChain(t, "leaf.example")
+	sum := sha256.Sum256(chain.leafDER)
+	token := signJWTWithHeader(t, chain.leafKey, map[string]any{"x5c": chain.x5c(), "x5t#S256": base64.RawURLEncoding.EncodeToString(sum[:])}, jwt.MapClaims{"sub": "u1"})
+	l, err := openToken(token, tokenKeys{})
+	if err != nil {
+		t.Fatalf("openToken: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := renderLayerHuman(&buf, newFormatter(), l); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	green := validStyle.printfWrap().prefix
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, "matches the leaf certificate") && strings.Contains(line, green) {
+			t.Errorf("a thumbprint match the token asserts about itself must not look like a VALID verdict: %q", line)
+		}
 	}
 }

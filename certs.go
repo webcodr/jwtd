@@ -31,20 +31,30 @@ type certSummary struct {
 }
 
 // certChain is a header's x5c chain, leaf first. Note explains an x5c member
-// that is not an array of strings. X5tS256Match and X5tMatch report whether the
-// x5t#S256 / x5t headers match the leaf, and are nil when the header is absent
-// or the leaf did not decode.
+// that is empty or not an array. X5tS256 and X5t compare the x5t#S256 / x5t
+// headers with the leaf, and are nil when that header is absent.
 type certChain struct {
-	Certs        []certSummary
-	Note         string
-	X5tS256Match *bool
-	X5tMatch     *bool
+	Certs   []certSummary
+	Note    string
+	X5tS256 *thumbprintCheck
+	X5t     *thumbprintCheck
+}
+
+// thumbprintCheck is the comparison of a thumbprint header with the leaf
+// certificate. Problem is set, and Matches meaningless, when the comparison
+// could not be made: the header is not a string, or the leaf did not decode.
+type thumbprintCheck struct {
+	Matches bool
+	Problem string
 }
 
 // summarizeX5C decodes a header's x5c chain for display. It returns nil when the
-// header has no x5c member. It never fails: header content has never made a
-// decode fail, so an entry that is not a certificate becomes a summary with
-// Err set, and an x5c that is not an array becomes a Note.
+// header has no x5c member. It never fails, so a malformed x5c never makes a JWS
+// decode fail: an entry that is not a certificate becomes a summary with Err
+// set, and an x5c that is empty or not an array becomes a Note. (A JWE is
+// different: go-jose validates x5c itself while parsing the protected header,
+// so a JWE with a malformed x5c fails in parseJWE before jwtd sees it; see
+// TestDecodeJWE_MalformedX5CIsAParseError.)
 func summarizeX5C(header map[string]any) *certChain {
 	raw, ok := header["x5c"]
 	if !ok {
@@ -53,6 +63,9 @@ func summarizeX5C(header map[string]any) *certChain {
 	entries, ok := raw.([]any)
 	if !ok {
 		return &certChain{Note: "x5c is not an array of base64-encoded certificates"}
+	}
+	if len(entries) == 0 {
+		return &certChain{Note: "x5c is empty"}
 	}
 
 	chain := &certChain{Certs: make([]certSummary, 0, len(entries))}
@@ -65,19 +78,27 @@ func summarizeX5C(header map[string]any) *certChain {
 		chain.Certs = append(chain.Certs, summary)
 	}
 
-	if leafDER != nil {
-		if want, ok := header["x5t#S256"].(string); ok {
-			sum := sha256.Sum256(leafDER)
-			match := want == base64.RawURLEncoding.EncodeToString(sum[:])
-			chain.X5tS256Match = &match
-		}
-		if want, ok := header["x5t"].(string); ok {
-			sum := sha1.Sum(leafDER)
-			match := want == base64.RawURLEncoding.EncodeToString(sum[:])
-			chain.X5tMatch = &match
-		}
-	}
+	chain.X5tS256 = checkThumbprint(header, "x5t#S256", leafDER, func(der []byte) []byte { sum := sha256.Sum256(der); return sum[:] })
+	chain.X5t = checkThumbprint(header, "x5t", leafDER, func(der []byte) []byte { sum := sha1.Sum(der); return sum[:] })
 	return chain
+}
+
+// checkThumbprint compares a thumbprint header with the leaf. It returns nil
+// when the header is absent, and a check carrying a Problem when the
+// comparison cannot be made, so a present header is never silently ignored.
+func checkThumbprint(header map[string]any, name string, leafDER []byte, digest func([]byte) []byte) *thumbprintCheck {
+	raw, present := header[name]
+	if !present {
+		return nil
+	}
+	want, ok := raw.(string)
+	switch {
+	case !ok:
+		return &thumbprintCheck{Problem: "not a string"}
+	case leafDER == nil:
+		return &thumbprintCheck{Problem: "the leaf certificate did not decode"}
+	}
+	return &thumbprintCheck{Matches: want == base64.RawURLEncoding.EncodeToString(digest(leafDER))}
 }
 
 // summarizeCert decodes one x5c entry: standard base64 DER, as RFC 7515

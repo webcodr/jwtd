@@ -53,8 +53,8 @@ func TestSummarizeX5C(t *testing.T) {
 		if leaf.SelfIssued || !root.SelfIssued {
 			t.Errorf("SelfIssued = %v / %v, want false / true", leaf.SelfIssued, root.SelfIssued)
 		}
-		if got.X5tS256Match != nil || got.X5tMatch != nil {
-			t.Errorf("thumbprint matches set without x5t headers")
+		if got.X5tS256 != nil || got.X5t != nil {
+			t.Errorf("thumbprint checks set without x5t headers")
 		}
 	})
 
@@ -106,12 +106,12 @@ func TestSummarizeX5C(t *testing.T) {
 			"x5t#S256": s256,
 			"x5t":      base64.RawURLEncoding.EncodeToString(leafS1[:]),
 		})
-		if got.X5tS256Match == nil || !*got.X5tS256Match || got.X5tMatch == nil || !*got.X5tMatch {
-			t.Fatalf("matches = %v / %v, want true / true", got.X5tS256Match, got.X5tMatch)
+		if got.X5tS256 == nil || !got.X5tS256.Matches || got.X5t == nil || !got.X5t.Matches {
+			t.Fatalf("checks = %+v / %+v, want matches / matches", got.X5tS256, got.X5t)
 		}
 		got = summarizeX5C(map[string]any{"x5c": chain.x5c(), "x5t#S256": "AAAA"})
-		if got.X5tS256Match == nil || *got.X5tS256Match {
-			t.Fatalf("X5tS256Match = %v, want false for a wrong thumbprint", got.X5tS256Match)
+		if got.X5tS256 == nil || got.X5tS256.Matches || got.X5tS256.Problem != "" {
+			t.Fatalf("X5tS256 = %+v, want a checked mismatch for a wrong thumbprint", got.X5tS256)
 		}
 	})
 }

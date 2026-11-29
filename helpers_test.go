@@ -851,3 +851,18 @@ func signJWTWithHeader(t *testing.T, key *rsa.PrivateKey, header map[string]any,
 	}
 	return signed
 }
+
+// selfSignedCertDER returns a self-signed RSA certificate built from tmpl, for
+// tests that need unusual subjects, SANs, or validity windows.
+func selfSignedCertDER(t *testing.T, tmpl *x509.Certificate) ([]byte, *rsa.PrivateKey) {
+	t.Helper()
+	key := generateRSAKey(t)
+	if tmpl.SerialNumber == nil {
+		tmpl.SerialNumber = big.NewInt(1)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+	return der, key
+}

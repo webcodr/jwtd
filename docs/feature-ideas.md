@@ -149,7 +149,8 @@ subject, issuer, serial, validity (on the `--at`/`--tz` clock), key, SANs, and
 the SHA-256 thumbprint in `x5t#S256` form. `x5t#S256`/`x5t` headers are checked
 against the leaf. Under `--json` the chain appears as `certificates`.
 
-- **Never fails the decode.** A malformed entry is shown as such.
+- **Never fails a JWS decode.** A malformed entry is shown as such. (A JWE's
+  parser validates `x5c` itself, so a malformed one there is a parse error.)
 - **Display only.** The chain is never used to verify the token, never
   validated, and `x5u` is never fetched.
 
