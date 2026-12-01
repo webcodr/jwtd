@@ -693,4 +693,3 @@ func TestDiff_EncryptedPartSizesAndNestedMismatchesAndAllUnchanged(t *testing.T)
 		`+ "`+longB+`"`,
 	)
 }
-
