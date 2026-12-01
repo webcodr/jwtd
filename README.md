@@ -323,6 +323,7 @@ jwtd --key recipient.pem --verify-key issuer.pem < multi-recipient-jwe.json
 - **JWS JSON Serialization**: renders protected and unprotected headers (enforcing disjoint header parameter names), payloads (JSON objects with timestamp formatting, other JSON values, or raw non-JSON bytes), and every signature entry in General serialization. Each signature verifies independently against `--key`/`--verify-key` (exiting nonzero if any signature fails).
 - **JWE JSON Serialization**: renders protected headers, shared unprotected headers, AAD, per-recipient headers and encrypted key sizes, and decrypts multi-recipient envelopes by trying each recipient's `kid`/`alg` with `DecryptMulti`.
 - **Raw non-JSON JWS payloads**: compact JWS tokens carrying arbitrary non-JSON payloads (without `"typ": "JWT"`) decode, verify signatures, and extract via `--payload`, while failing closed on `--verify-claims` / `--claim`. Strict JWT validation still rejects malformed or trailing JSON objects and literal `null`/`[...]` payloads on compact JWTs.
+- **JWS extensions are refused**: jwtd implements none, so a JWS whose header carries `crit` is rejected (RFC 7515 §4.1.11), as is an RFC 7797 unencoded payload (`"b64": false`), in every serialization.
 
 ### SD-JWT (Selective Disclosure JWT, RFC 9901)
 
@@ -400,7 +401,7 @@ echo "$OLD_TOKEN" | jwtd diff - "$NEW_TOKEN"               # read one token from
 
 Header and payload objects are compared recursively, showing only added (`+`), removed (`-`), and changed (`~`) fields by default (`--all`/`-a` includes unchanged fields). Timestamp claims (`iat`, `exp`, `nbf`, `auth_time`, `updated_at`) render in UTC by default (or `--local`/`--tz`) with human-readable signed deltas such as `(+1h)` or `(-15m)`; `--json` keeps raw numeric values alongside `deltaSeconds`.
 
-`--key` and `--verify-key` (and `JWTD_KEY`/`JWTD_VERIFY_KEY`) apply to both tokens, so JWK Sets verify tokens across `kid` rotations and encrypted/nested tokens are decrypted before diffing. Undecrypted JWEs with distinct ciphertexts are always reported as different rather than assumed equal. Like `git diff`, `jwtd diff` exits `0` on a valid diff unless `--exit-code` is passed (exiting `1` when tokens differ) or a signature check fails (exiting `1`).
+`--key` and `--verify-key` (and `JWTD_KEY`/`JWTD_VERIFY_KEY`) apply to both tokens, so JWK Sets verify tokens across `kid` rotations and encrypted/nested tokens are decrypted before diffing. Undecrypted JWEs with distinct ciphertexts are always reported as different rather than assumed equal. Like `git diff`, `jwtd diff` exits `0` on a valid diff unless `--exit-code` is passed (exiting `1` when tokens differ) or a signature check fails (exiting `1`). An SD-JWT whose disclosures or Key Binding JWT do not bind also exits `1`, is reported under `SD-JWT Binding`, and never compares equal; Key Binding JWTs are diffed like any other JWT.
 
 ### Batch / stream and looping interactive mode
 
