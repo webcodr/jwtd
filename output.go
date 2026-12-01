@@ -183,6 +183,12 @@ func renderLayerHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 	if l.sdjwt != nil {
 		return renderSDJWTHuman(w, f, l)
 	}
+	if l.jsonJWS != nil {
+		return renderJSONJWSHuman(w, f, l)
+	}
+	if l.jweJSON != nil {
+		return renderJSONJWEHeadersAndMeta(w, f, l)
+	}
 
 	if err := printSection(w, f, "Protected Header", l.header); err != nil {
 		return err
@@ -213,14 +219,23 @@ func renderJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 	if err := printCertificates(w, summarizeX5C(p.header)); err != nil {
 		return err
 	}
-	// formatTimestamps rewrites claim values into display strings, so it runs
-	// on a copy: p.claims stays the authoritative parse for validation.
-	display := maps.Clone(p.claims)
-	formatTimestamps(display)
-	// Converted to the plain map type: jwt.MapClaims is a named type, which the
-	// formatter's fast path does not match.
-	if err := printSection(w, f, "Payload", map[string]any(display)); err != nil {
-		return err
+	if p.claims != nil {
+		// formatTimestamps rewrites claim values into display strings, so it runs
+		// on a copy: p.claims stays the authoritative parse for validation.
+		display := maps.Clone(p.claims)
+		formatTimestamps(display)
+		// Converted to the plain map type: jwt.MapClaims is a named type, which the
+		// formatter's fast path does not match.
+		if err := printSection(w, f, "Payload", map[string]any(display)); err != nil {
+			return err
+		}
+	} else {
+		if err := labelStyle.fprintln(w, "Payload"); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(w, escapeTerminalText(p.rawPayload)); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
@@ -391,6 +406,10 @@ func renderNestedHuman(w io.Writer, f *jsonFormatter, nested *tokenLayer) error 
 		label = "Decrypted Payload (nested JWE)"
 	case nested.sdjwt != nil:
 		label = "Decrypted Payload (nested SD-JWT)"
+	case nested.jsonJWS != nil && nested.jsonJWS.claims == nil:
+		label = "Decrypted Payload (nested JWS)"
+	case nested.jws != nil && nested.jws.claims == nil:
+		label = "Decrypted Payload (nested JWS)"
 	}
 	if err := printNestedPayload(w, label, buf.Bytes()); err != nil {
 		return err

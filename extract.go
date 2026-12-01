@@ -89,8 +89,21 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 		if l.jws != nil {
 			return writeSelected(w, l.jws.header, sel, jsonOut)
 		}
+		if l.jsonJWS != nil {
+			if len(l.jsonJWS.signatures) == 1 {
+				return writeSelected(w, l.jsonJWS.signatures[0].header, sel, jsonOut)
+			}
+			hdrs := make([]any, len(l.jsonJWS.signatures))
+			for i, s := range l.jsonJWS.signatures {
+				hdrs[i] = s.header
+			}
+			return writeSelected(w, hdrs, sel, jsonOut)
+		}
 		if l.sdjwt != nil {
 			return writeSelected(w, l.sdjwt.issuer.header, sel, jsonOut)
+		}
+		if l.jweJSON != nil && len(l.header) == 0 {
+			return writeSelected(w, jweRecipientHeader(l.header, l.jweJSON, 0), sel, jsonOut)
 		}
 		return writeSelected(w, l.header, sel, jsonOut)
 	case selectPayload:
@@ -117,10 +130,30 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bool) error {
 	in := l.innermost()
 	if in.jws != nil {
-		// Converted to the plain map type for the formatter's fast path, as in
-		// renderJWSHuman. The raw parse is used, never the formatTimestamps
-		// display copy, so the output stays valid JSON.
-		return writeSelected(w, map[string]any(in.jws.claims), sel, jsonOut)
+		if in.jws.claims != nil {
+			// Converted to the plain map type for the formatter's fast path, as in
+			// renderJWSHuman. The raw parse is used, never the formatTimestamps
+			// display copy, so the output stays valid JSON.
+			return writeSelected(w, map[string]any(in.jws.claims), sel, jsonOut)
+		}
+		if jsonOut {
+			return writeCompactJSON(w, string(in.jws.rawPayload))
+		}
+		_, err := fmt.Fprintln(w, escapeTerminalText(in.jws.rawPayload))
+		return err
+	}
+	if in.jsonJWS != nil {
+		if in.jsonJWS.claims != nil {
+			return writeSelected(w, map[string]any(in.jsonJWS.claims), sel, jsonOut)
+		}
+		if in.jsonJWS.hasJSONValue {
+			return writeSelected(w, in.jsonJWS.jsonValue, sel, jsonOut)
+		}
+		if jsonOut {
+			return writeCompactJSON(w, string(in.jsonJWS.rawPayload))
+		}
+		_, err := fmt.Fprintln(w, escapeTerminalText(in.jsonJWS.rawPayload))
+		return err
 	}
 	if in.sdjwt != nil {
 		return writeSelected(w, map[string]any(in.sdjwt.reconstructed), sel, jsonOut)

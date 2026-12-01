@@ -6,7 +6,7 @@ jwtd is a CLI tool written in Go that decodes and pretty-prints JSON Web Tokens 
 
 ## Architecture
 
-All functionality lives in package `main`, split across twelve source files:
+All functionality lives in package `main`, split across thirteen source files:
 
 ### `main.go` - CLI, token input, and the JWT/JWS path
 
@@ -59,6 +59,12 @@ All functionality lives in package `main`, split across twelve source files:
 - `printClaimsVerdict()` / `claimReason()` - `printClaimsVerdict` runs the core against already-parsed claims and renders `Claims: VALID`/`INVALID` with the reason, returning the `errInvalidClaims` sentinel on failure; it must be given the raw parse, not the display copy `formatTimestamps` rewrites. Production code always holds a `parsedJWT` here, so the token-parsing wrapper lives in `helpers_test.go` (`verifyClaims`) alongside `verifySignature`. `claimReason` flattens the validator's newline-joined multi-error onto one `; `-separated line so the dim reason and wrapped error stay readable
 
 **Claim validation is display-and-exit-code only, and deliberately separate from signature verification.** It performs no cryptography and runs whether or not a key is given, so `--verify-claims` on an unverified token still reports expiry — the two verdicts (`Signature:` and `Claims:`) are shown independently and either failing exits nonzero. This keeps the pre-existing invariant that a bare decode never fails on expiry intact: nothing validates claims unless a claim flag is passed.
+
+### `jsonser.go` - JWS / JWE JSON Serialization and raw non-JSON JWS payloads
+
+- `isJSONSerialization()` / `parseJSONSerialization()` / `parseJSONJWS()` / `parseJSONJWE()` - Detect and strictly parse RFC 7515 §7.2 Flattened/General JWS and RFC 7516 §7.2 Flattened/General JWE JSON Serialization (discriminating by `"payload"` vs `"ciphertext"` per RFC 7516 §9, rejecting ambiguous objects, enforcing disjoint protected/unprotected header parameter names, and preserving internal whitespace inside JSON strings in `sanitizeToken`). `decryptJSONJWE` decrypts multi-recipient JWEs by loading a key per recipient's effective `kid`/`alg` and calling `jwe.DecryptMulti`. `openJSONJWS` verifies each signature entry via the shared `verifySigningInput` allowlist (exiting nonzero if any signature fails)
+- `parseRawCompactJWS()` - Supports RFC 7515 compact JWS tokens carrying arbitrary non-JSON payloads (storing `rawPayload []byte` on `parsedJWT` with `claims == nil`) while preserving strict compact-JWT rejections: refuses tokens with `"typ": "JWT"`, payloads starting with `{` (trailing/malformed JSON objects), and valid non-object JSON (`null`, arrays). `claimsTarget` returns `reasonPayloadNotClaimSet` so `--verify-claims` and `--claim` fail closed
+- `renderJSONJWSHuman()` / `renderJSONJWEHeadersAndMeta()` / `buildJSONJWSOut()` - Render human and `--json` output for Flattened/General JWS and JWE JSON Serialization (including per-signature headers/verdicts, shared unprotected headers, AAD, and per-recipient metadata/decryption index), keeping compact JWT/JWE output byte-identical
 
 ### `sdjwt.go` - RFC 9901 Selective Disclosure JWTs
 
