@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/go-jose/go-jose/v4"
@@ -254,6 +256,24 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 	return s, nil
 }
 
+// sameKey reports whether two loaded keys are the same key. Every key type the
+// loaders return is a []byte secret or a standard library key with an Equal
+// method; anything else is never treated as a duplicate, so the worst a new
+// type can cost is a repeated attempt.
+func sameKey(a, b any) bool {
+	if sa, ok := a.([]byte); ok {
+		sb, ok := b.([]byte)
+		return ok && bytes.Equal(sa, sb)
+	}
+	if ka, ok := a.(interface{ Equal(crypto.PrivateKey) bool }); ok {
+		return ka.Equal(b)
+	}
+	if ka, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
+		return ka.Equal(b)
+	}
+	return false
+}
+
 // isRedundantTopEncryptedKey reports whether a General JWE's top-level
 // encrypted_key is a string equal to recipients[0].encrypted_key.
 func isRedundantTopEncryptedKey(raw map[string]any) bool {
@@ -470,8 +490,10 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 		return plaintext, 0, nil
 	}
 
-	var firstLoadErr, firstDecryptErr error
-	anyLoaded := false
+	// Every recipient's kid is checked before anything is decrypted, so a
+	// malformed one fails the token wherever it sits: checked lazily, it was
+	// skipped whenever an earlier recipient's key decrypted.
+	selectors := make([]keySelector, len(meta.recipients))
 	for i := range meta.recipients {
 		hdr := jweRecipientHeader(protected, meta, i)
 		kid, err := headerKID(hdr)
@@ -479,7 +501,22 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 			return nil, -1, err
 		}
 		alg, _ := hdr["alg"].(string)
-		key, err := loadKeyForToken(keyStr, keySelector{kid: kid, use: "enc", alg: alg})
+		selectors[i] = keySelector{kid: kid, use: "enc", alg: alg}
+	}
+
+	// DecryptMulti tries a key against every recipient, so each distinct key
+	// is tried once. Retrying it per recipient made a wrong key cost N² key
+	// unwraps — PBES2 ones included — instead of N.
+	var firstLoadErr, firstDecryptErr error
+	anyLoaded := false
+	seen := map[keySelector]bool{}
+	var tried []any
+	for _, sel := range selectors {
+		if seen[sel] {
+			continue
+		}
+		seen[sel] = true
+		key, err := loadKeyForToken(keyStr, sel)
 		if err != nil {
 			if firstLoadErr == nil {
 				firstLoadErr = err
@@ -487,6 +524,10 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 			continue
 		}
 		anyLoaded = true
+		if slices.ContainsFunc(tried, func(k any) bool { return sameKey(k, key) }) {
+			continue
+		}
+		tried = append(tried, key)
 		idx, _, plaintext, err := jwe.DecryptMulti(key)
 		if err == nil {
 			return plaintext, idx, nil
