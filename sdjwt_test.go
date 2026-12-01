@@ -713,3 +713,33 @@ func TestSDJWT_CNFKeyConstraintsAreHonoured(t *testing.T) {
 		})
 	}
 }
+
+// TestSDJWT_AbortedReconstructionDoesNotFlagUnvisitedDisclosures pins audit
+// finding L2: after reconstruction stops on an error, disclosures it never
+// reached are "not checked", not "(unmatched)" or "not referenced".
+func TestSDJWT_AbortedReconstructionDoesNotFlagUnvisitedDisclosures(t *testing.T) {
+	dConflict := makeObjectDisclosure(t, "s1", "name", "Alice")
+	dOther := makeObjectDisclosure(t, "s2", "age", 42)
+	payload := `{"name":"Bob","_sd":["` + sdDigestWith("sha-256", dConflict) + `","` + sdDigestWith("sha-256", dOther) + `"]}`
+	tok := makeJWT(`{"alg":"HS256"}`, payload, "c2ln") + "~" + dConflict + "~" + dOther + "~"
+
+	out, _, err := runCLI(t, "--color=never", tok)
+	if !errors.Is(err, errInvalidSDJWT) || !strings.Contains(err.Error(), "conflicts with an existing claim") {
+		t.Fatalf("err = %v, want the conflict", err)
+	}
+	if strings.Contains(err.Error(), "not referenced") || strings.Contains(out, "(unmatched)") {
+		t.Errorf("an unvisited disclosure was reported unmatched:\nerr: %v\n%s", err, out)
+	}
+	assertOutputContains(t, out, "(not checked)")
+
+	jsonOut, _, _ := runCLI(t, "--json", tok)
+	var m map[string]any
+	if err := decodeJSON([]byte(jsonOut), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range m["disclosures"].([]any) {
+		if matched, ok := d.(map[string]any)["matched"]; ok && matched == false {
+			t.Errorf("--json reports matched:false after an aborted reconstruction: %v", d)
+		}
+	}
+}

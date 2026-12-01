@@ -89,6 +89,10 @@ type parsedSDJWT struct {
 	undisclosedDigests int
 	kb                 *sdKeyBinding
 	kbHashInput        string // "<issuer-jwt>~<d1>~...~" for KB-JWT sd_hash verification
+	// matchingComplete is false when reconstruction did not visit the whole
+	// payload (it stopped on an error, or the hash algorithm is unsupported),
+	// so a disclosure that is not matched may simply not have been reached.
+	matchingComplete bool
 }
 
 func sdHashFunc(alg string) (func() hash.Hash, crypto.Hash, bool) {
@@ -205,8 +209,11 @@ func parseSDJWT(tokenStr string) (*parsedSDJWT, error) {
 		if rerr != nil {
 			bindingErrors = append(bindingErrors, rerr.Error())
 		}
+		// After an aborted reconstruction an unmatched disclosure may only be
+		// unvisited; the abort is the error, not a list of false "unreferenced".
+		sd.matchingComplete = rerr == nil
 		for i, d := range disclosures {
-			if d.err == "" && !d.matched {
+			if sd.matchingComplete && d.err == "" && !d.matched {
 				bindingErrors = append(bindingErrors, fmt.Sprintf("disclosure [%d] (%s) was not referenced by any digest in the payload", i, disclosureLabel(d)))
 			}
 		}
@@ -696,8 +703,12 @@ func printDisclosures(w io.Writer, sd *parsedSDJWT) error {
 			continue
 		}
 		status := ""
-		if !d.matched {
+		switch {
+		case d.matched:
+		case sd.matchingComplete:
 			status = " " + ic.prefix + "(unmatched)" + ic.suffix
+		default:
+			status = " " + dimStyle.wrap().prefix + "(not checked)" + dimStyle.wrap().suffix
 		}
 		valText := formatDiffJSONValue(d.value)
 		if d.kind == disclosureObject {
@@ -797,7 +808,7 @@ type sdDisclosureJSON struct {
 	Salt       string         `json:"salt,omitempty"`
 	ClaimName  string         `json:"claimName,omitempty"`
 	ClaimValue *any           `json:"claimValue,omitempty"`
-	Matched    bool           `json:"matched"`
+	Matched    *bool          `json:"matched,omitempty"` // absent when matching did not complete
 	Error      string         `json:"error,omitempty"`
 }
 
@@ -843,8 +854,11 @@ func buildSDJWTJSON(l *tokenLayer) *sdjwtJSON {
 			Kind:      d.kind,
 			Salt:      d.salt,
 			ClaimName: d.name,
-			Matched:   d.matched,
 			Error:     d.err,
+		}
+		if d.matched || sd.matchingComplete {
+			m := d.matched
+			entry.Matched = &m
 		}
 		if d.err == "" {
 			v := d.value
