@@ -51,20 +51,20 @@ const (
 )
 
 // isJWE returns true if the token string looks like a JWE compact serialization
-// (5 dot-separated parts) rather than a JWT (3 parts).
+// (5 dot-separated parts) rather than a JWT (3 parts) or SD-JWT (contains '~').
 func isJWE(token string) bool {
-	return strings.Count(token, ".") == jweDelimiters
+	return !strings.Contains(token, "~") && strings.Count(token, ".") == jweDelimiters
 }
 
 // isJWEBytes and isJWTBytes are the byte forms, used where the candidate is a
 // decrypted payload that may be large: testing its shape must not cost a full
 // copy of it just to reach the string predicates.
 func isJWEBytes(token []byte) bool {
-	return bytes.Count(token, []byte(".")) == jweDelimiters
+	return bytes.IndexByte(token, '~') < 0 && bytes.Count(token, []byte(".")) == jweDelimiters
 }
 
 func isJWTBytes(token []byte) bool {
-	return bytes.Count(token, []byte(".")) == jwtDelimiters
+	return bytes.IndexByte(token, '~') < 0 && bytes.Count(token, []byte(".")) == jwtDelimiters
 }
 
 // parseJWE parses a compact JWE and extracts its protected header map.

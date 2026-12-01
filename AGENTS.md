@@ -6,7 +6,7 @@ jwtd is a CLI tool written in Go that decodes and pretty-prints JSON Web Tokens 
 
 ## Architecture
 
-All functionality lives in package `main`, split across eleven source files:
+All functionality lives in package `main`, split across twelve source files:
 
 ### `main.go` - CLI, token input, and the JWT/JWS path
 
@@ -59,6 +59,12 @@ All functionality lives in package `main`, split across eleven source files:
 - `printClaimsVerdict()` / `claimReason()` - `printClaimsVerdict` runs the core against already-parsed claims and renders `Claims: VALID`/`INVALID` with the reason, returning the `errInvalidClaims` sentinel on failure; it must be given the raw parse, not the display copy `formatTimestamps` rewrites. Production code always holds a `parsedJWT` here, so the token-parsing wrapper lives in `helpers_test.go` (`verifyClaims`) alongside `verifySignature`. `claimReason` flattens the validator's newline-joined multi-error onto one `; `-separated line so the dim reason and wrapped error stay readable
 
 **Claim validation is display-and-exit-code only, and deliberately separate from signature verification.** It performs no cryptography and runs whether or not a key is given, so `--verify-claims` on an unverified token still reports expiry — the two verdicts (`Signature:` and `Claims:`) are shown independently and either failing exits nonzero. This keeps the pre-existing invariant that a bare decode never fails on expiry intact: nothing validates claims unless a claim flag is passed.
+
+### `sdjwt.go` - RFC 9901 Selective Disclosure JWTs
+
+- `isSDJWT()` / `isSDJWTBytes()` / `parseSDJWT()` / `parseDisclosure()` / `sdReconstructor` - Detect tilde-delimited RFC 9901 SD-JWTs (`~` never appears in compact JWS/JWE, and `isJWE`/`isJWEBytes`/`isJWTBytes` in `jwe.go` explicitly exclude `~` so an SD-JWT+KB carrying 4 dots is never mistaken for a JWE). Parse the issuer-signed JWT, every base64url JSON-array disclosure (3-element object property or 2-element array element), and any attached Key Binding JWT. Reconstruct claims recursively across nested `_sd` arrays and `{"...": "<digest>"}` array placeholders (capped at `maxSDJWTDepth = 64`), using `_sd_alg` (`sha-256` default, `sha-384`, `sha-512`; unsupported/weak algorithms fail closed). Reject duplicate digests, duplicate disclosures, unreferenced disclosures, conflicting/reserved claim names (`_sd`, `...`, top-level `_sd_alg`), arity mismatches, and array placeholders with extra keys with `errInvalidSDJWT`
+- `evaluateKeyBinding()` / `verifyKeyBindingSignature()` / `extractCNFPublicKey()` - Validate KB-JWT `typ == "kb+jwt"`, required claims (`iat`, `aud`, `nonce`, `sd_hash`), and constant-time `sd_hash` over the exact SD-JWT prefix including the trailing `~`. **KB-JWT signature verification against `cnf.jwk` runs ONLY after the issuer-signed JWT itself verified `VALID` against a user-supplied key** (`openSDJWT` in `layers.go`), so an untrusted token can never verify its own KB-JWT; `extractCNFPublicKey` rejects symmetric (`oct`) and private JWKs so only asymmetric public keys are accepted, and passes the key through `verifyLoadedKeySignature` (enforcing `validMethodsForKey`)
+- `renderSDJWTHuman()` / `buildSDJWTJSON()` - Render the reconstructed `Payload`, `Disclosures` list (with undisclosed/decoy digest count and terminal-escaped claim names/values), issuer `Signature`, and optional `Key Binding JWT` section (plain text for `sd_hash` match without a verified issuer signature, red for mismatch/invalid). `--json` emits `payload` (reconstructed), `rawPayload` (original issuer payload), `disclosures` (with pointer `ClaimValue *any` so explicit `null` is preserved), `disclosuresValid`, `undisclosedDigests`, and `keyBinding`. `layers.go` (`claimsTarget`, `signatureFailure`, `sdjwtBindingFailure`, `hasJWS`, `openPlaintext`), `extract.go`, `jsonout.go`, and `diff.go` all consume the opened SD-JWT layer so claim validation, extraction, nested JWEs, and `jwtd diff` work uniformly and fail closed
 
 ### `jwe.go` - JWE parsing and decryption
 

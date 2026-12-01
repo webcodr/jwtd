@@ -180,6 +180,9 @@ func renderLayerHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 	if l.jws != nil {
 		return renderJWSHuman(w, f, l)
 	}
+	if l.sdjwt != nil {
+		return renderSDJWTHuman(w, f, l)
+	}
 
 	if err := printSection(w, f, "Protected Header", l.header); err != nil {
 		return err
@@ -379,12 +382,15 @@ func escapeCertText(s string) string {
 func renderNestedHuman(w io.Writer, f *jsonFormatter, nested *tokenLayer) error {
 	var buf bytes.Buffer
 	verdictErr := renderLayerHuman(&buf, f, nested)
-	if verdictErr != nil && !errors.Is(verdictErr, errInvalidSignature) {
+	if verdictErr != nil && !errors.Is(verdictErr, errInvalidSignature) && !errors.Is(verdictErr, errInvalidSDJWT) {
 		return verdictErr
 	}
 	label := "Decrypted Payload (nested JWT)"
-	if nested.jwe != nil {
+	switch {
+	case nested.jwe != nil:
 		label = "Decrypted Payload (nested JWE)"
+	case nested.sdjwt != nil:
+		label = "Decrypted Payload (nested SD-JWT)"
 	}
 	if err := printNestedPayload(w, label, buf.Bytes()); err != nil {
 		return err

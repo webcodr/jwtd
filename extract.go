@@ -51,6 +51,15 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 		invalid = fmt.Errorf("%w: %s", errInvalidSignature, f.reason)
 	}
 
+	if reason := l.sdjwtBindingFailure(); reason != "" {
+		if err := printVerdict(errw, "SD-JWT", false, escapeCertText(reason)); err != nil {
+			return err
+		}
+		if invalid == nil {
+			invalid = fmt.Errorf("%w: %s", errInvalidSDJWT, reason)
+		}
+	}
+
 	if checks.requested() {
 		claims, reason := l.claimsTarget()
 		if reason == "" {
@@ -79,6 +88,9 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 		// could not authenticate (the header is the AEAD's associated data).
 		if l.jws != nil {
 			return writeSelected(w, l.jws.header, sel, jsonOut)
+		}
+		if l.sdjwt != nil {
+			return writeSelected(w, l.sdjwt.issuer.header, sel, jsonOut)
 		}
 		return writeSelected(w, l.header, sel, jsonOut)
 	case selectPayload:
@@ -109,6 +121,9 @@ func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bo
 		// renderJWSHuman. The raw parse is used, never the formatTimestamps
 		// display copy, so the output stays valid JSON.
 		return writeSelected(w, map[string]any(in.jws.claims), sel, jsonOut)
+	}
+	if in.sdjwt != nil {
+		return writeSelected(w, map[string]any(in.sdjwt.reconstructed), sel, jsonOut)
 	}
 	if !in.decrypted {
 		if in == l {

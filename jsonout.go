@@ -70,6 +70,9 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 	if f := l.signatureFailure(); f != nil {
 		invalid = fmt.Errorf("%w: %s", errInvalidSignature, f.reason)
 	}
+	if reason := l.sdjwtBindingFailure(); reason != "" && invalid == nil {
+		invalid = fmt.Errorf("%w: %s", errInvalidSDJWT, reason)
+	}
 
 	if checks.requested() {
 		valid, reason := false, ""
@@ -84,6 +87,8 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 		}
 		switch out := top.(type) {
 		case *jwtJSON:
+			out.ClaimsValid = &valid
+		case *sdjwtJSON:
 			out.ClaimsValid = &valid
 		case *jweJSON:
 			out.ClaimsValid = &valid
@@ -166,8 +171,11 @@ func thumbprintMatch(c *thumbprintCheck) *bool {
 }
 
 // layerJSON encodes one layer and, recursively, the token it decrypted to. It
-// returns a *jwtJSON or a *jweJSON.
+// returns a *jwtJSON, *sdjwtJSON, or *jweJSON.
 func layerJSON(l *tokenLayer) any {
+	if l.sdjwt != nil {
+		return buildSDJWTJSON(l)
+	}
 	if p := l.jws; p != nil {
 		out := &jwtJSON{
 			Header:       p.header,

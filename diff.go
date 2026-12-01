@@ -100,6 +100,9 @@ type layerDiff struct {
 }
 
 func tokenLayerType(l *tokenLayer) string {
+	if l.sdjwt != nil {
+		return "sd-jwt"
+	}
 	if l.jws != nil {
 		return "jwt"
 	}
@@ -107,6 +110,9 @@ func tokenLayerType(l *tokenLayer) string {
 }
 
 func tokenLayerHeader(l *tokenLayer) map[string]any {
+	if l.sdjwt != nil {
+		return l.sdjwt.issuer.header
+	}
 	if l.jws != nil {
 		return l.jws.header
 	}
@@ -150,12 +156,47 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 			}
 			if a.jws != nil {
 				d.signature.sigA = a.jws.parts[2]
+			} else if a.sdjwt != nil {
+				d.signature.sigA = a.sdjwt.issuer.parts[2]
 			}
 			if b.jws != nil {
 				d.signature.sigB = b.jws.parts[2]
+			} else if b.sdjwt != nil {
+				d.signature.sigB = b.sdjwt.issuer.parts[2]
 			}
 		}
 		return d
+	}
+
+	if a.sdjwt != nil {
+		header, headerEqual := diffMaps(a.sdjwt.issuer.header, b.sdjwt.issuer.header, false)
+		claimsA := a.sdjwt.reconstructed
+		if claimsA == nil {
+			claimsA = a.sdjwt.issuer.claims
+		}
+		claimsB := b.sdjwt.reconstructed
+		if claimsB == nil {
+			claimsB = b.sdjwt.issuer.claims
+		}
+		payload, payloadEqual := diffMaps(map[string]any(claimsA), map[string]any(claimsB), true)
+		sigEqual := a.sdjwt.issuer.parts[2] == b.sdjwt.issuer.parts[2]
+		return &layerDiff{
+			equal:        headerEqual && payloadEqual && sigEqual,
+			tokenAType:   "sd-jwt",
+			tokenBType:   "sd-jwt",
+			headerLabel:  "Header",
+			header:       header,
+			headerEqual:  headerEqual,
+			payload:      payload,
+			payloadEqual: payloadEqual,
+			signature: &signatureDiff{
+				equal:    sigEqual,
+				sigA:     a.sdjwt.issuer.parts[2],
+				sigB:     b.sdjwt.issuer.parts[2],
+				verdictA: a.sig,
+				verdictB: b.sig,
+			},
+		}
 	}
 
 	if a.jws != nil {
@@ -228,6 +269,8 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 		switch {
 		case a.nested.jws != nil && b.nested.jws != nil:
 			d.nestedLabel = "Decrypted Payload (nested JWT)"
+		case a.nested.sdjwt != nil && b.nested.sdjwt != nil:
+			d.nestedLabel = "Decrypted Payload (nested SD-JWT)"
 		case a.nested.jwe != nil && b.nested.jwe != nil:
 			d.nestedLabel = "Decrypted Payload (nested JWE)"
 		default:
@@ -608,7 +651,7 @@ func renderLayerDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, showAll b
 		return nil
 	}
 
-	if d.tokenAType == "jwt" {
+	if d.tokenAType == "jwt" || d.tokenAType == "sd-jwt" {
 		if hasVisibleFields(d.payload, showAll) {
 			if err := sectionBreak(w, first); err != nil {
 				return err
@@ -1119,7 +1162,7 @@ func buildLayerDiffJSON(d *layerDiff, showAll bool) *layerDiffJSON {
 		out.Header = headerDiffs
 	}
 
-	if d.tokenAType == "jwt" && !d.typeMismatch {
+	if (d.tokenAType == "jwt" || d.tokenAType == "sd-jwt") && !d.typeMismatch {
 		out.Payload = buildFieldDiffsJSON(d.payload, showAll)
 	}
 
