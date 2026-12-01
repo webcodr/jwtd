@@ -453,9 +453,21 @@ func evaluateKeyBinding(kbJWS *parsedJWT, kbHashInput string, newHash func() has
 		kb.problems = append(kb.problems, fmt.Sprintf(`typ header must be "kb+jwt" (got %q)`, typ))
 	}
 
+	// RFC 9901 §4.3: the holder signs with the private key of cnf.jwk, so a
+	// Key Binding JWT is never unsigned or MAC'd. Checked here rather than left
+	// to the signature check, which runs only when the issuer was verified.
+	if alg := kbJWS.method.Alg(); alg == "none" || strings.HasPrefix(alg, "HS") {
+		kb.problems = append(kb.problems, fmt.Sprintf("alg %q is not allowed: a Key Binding JWT must be signed with an asymmetric algorithm", alg))
+	}
+
 	for _, req := range []string{"iat", "aud", "nonce"} {
-		if _, ok := kbJWS.claims[req]; !ok {
+		v, ok := kbJWS.claims[req]
+		if !ok {
 			kb.problems = append(kb.problems, fmt.Sprintf("missing required claim %q", req))
+			continue
+		}
+		if prob := keyBindingClaimProblem(req, v); prob != "" {
+			kb.problems = append(kb.problems, prob)
 		}
 	}
 
@@ -491,6 +503,24 @@ func evaluateKeyBinding(kbJWS *parsedJWT, kbHashInput string, newHash func() has
 // cnf.jwk public key. It MUST only be called after the issuer-signed JWT's
 // signature has verified VALID against a user-supplied key, so cnf.jwk is
 // authenticated by the issuer.
+// keyBindingClaimProblem checks the type of a required Key Binding JWT claim
+// (RFC 9901 §4.3): iat is a representable NumericDate, and aud and nonce are
+// non-empty strings. Presence alone let "iat": null or "nonce": 123 bind.
+func keyBindingClaimProblem(name string, v any) string {
+	if name == "iat" {
+		if n, ok := v.(json.Number); ok {
+			if _, ok := claimTime(n.String()); ok {
+				return ""
+			}
+		}
+		return `claim "iat" must be a NumericDate`
+	}
+	if s, ok := v.(string); !ok || s == "" {
+		return fmt.Sprintf("claim %q must be a non-empty string", name)
+	}
+	return ""
+}
+
 func verifyKeyBindingSignature(sd *parsedSDJWT) {
 	if sd.kb == nil {
 		return
@@ -500,7 +530,7 @@ func verifyKeyBindingSignature(sd *parsedSDJWT) {
 	if claims == nil {
 		claims = sd.issuer.claims
 	}
-	pubKey, err := extractCNFPublicKey(claims)
+	pubKey, err := extractCNFPublicKey(claims, sd.kb.jws.method.Alg())
 	if err != nil {
 		sd.kb.sig = &verdict{valid: false, reason: err.Error()}
 		return
@@ -512,7 +542,7 @@ func verifyKeyBindingSignature(sd *parsedSDJWT) {
 	}
 }
 
-func extractCNFPublicKey(claims jwt.MapClaims) (any, error) {
+func extractCNFPublicKey(claims jwt.MapClaims, kbAlg string) (any, error) {
 	rawCNF, ok := claims["cnf"]
 	if !ok {
 		return nil, errors.New(`issuer JWT is missing "cnf" claim for Key Binding verification`)
@@ -544,6 +574,14 @@ func extractCNFPublicKey(claims jwt.MapClaims) (any, error) {
 	}
 	if !jwk.Valid() {
 		return nil, errors.New(`issuer JWT "cnf.jwk" is not a valid JWK`)
+	}
+	// The issuer may constrain the holder key; honour it as a JWK Set entry's
+	// "use" and "alg" are honoured when selecting a --key.
+	if jwk.Use != "" && jwk.Use != "sig" {
+		return nil, errors.New(`issuer JWT "cnf.jwk" is not a signing key ("use" is not "sig")`)
+	}
+	if jwk.Algorithm != "" && jwk.Algorithm != kbAlg {
+		return nil, errors.New(`issuer JWT "cnf.jwk" is restricted to a different algorithm than the Key Binding JWT uses`)
 	}
 	return jwk.Key, nil
 }

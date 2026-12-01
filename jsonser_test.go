@@ -360,6 +360,31 @@ func TestJSONSer_JWSRejectionsAndAlgConfusion(t *testing.T) {
 		t.Fatalf("expected flattened+general conflict error, got %v", err)
 	}
 
+	// A General envelope mixed with Flattened top-level members is refused:
+	// the top-level members would otherwise be silently ignored.
+	general := makeGeneralJWSJSON(t, []byte(`{"sub":"x"}`), []struct {
+		protected   map[string]any
+		unprotected map[string]any
+		method      jwt.SigningMethod
+		key         any
+	}{{protected: map[string]any{"alg": "RS256"}, method: jwt.SigningMethodRS256, key: rsaKey}})
+	for _, member := range []string{`"protected":"e30"`, `"header":{"kid":"x"}`} {
+		mixed := strings.TrimSuffix(general, "}") + "," + member + "}"
+		_, _, err = runCLI(t, mixed)
+		if err == nil || !strings.Contains(err.Error(), `cannot combine "signatures" with top-level`) {
+			t.Fatalf("General JWS with %s: expected mixed-envelope error, got %v", member, err)
+		}
+	}
+	// A top-level encrypted_key beside "recipients" is ignored by go-jose, so
+	// one that differs from the first recipient's is refused. (A copy of it is
+	// what go-jose's FullSerialize writes, and stays accepted: the General JWE
+	// fixtures in TestJSONSer_JWEFlattenedGeneralMultiRecipientAndAAD carry it.)
+	mixedJWE := `{"protected":"eyJlbmMiOiJBMjU2R0NNIn0","recipients":[{"header":{"alg":"RSA-OAEP-256"},"encrypted_key":"YWJj"}],"encrypted_key":"ZGVm","iv":"YWJj","ciphertext":"YWJj","tag":"YWJj"}`
+	_, _, err = runCLI(t, mixedJWE)
+	if err == nil || !strings.Contains(err.Error(), `top-level "encrypted_key" that differs`) {
+		t.Fatalf("General JWE with a differing top-level encrypted_key: expected mixed-envelope error, got %v", err)
+	}
+
 	// Trailing JSON after JWS JSON rejected.
 	_, _, err = runCLI(t, dupHdr+" {}")
 	if err == nil || !strings.Contains(err.Error(), "multiple JSON values") {
