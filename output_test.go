@@ -1060,3 +1060,27 @@ func TestRenderCertificates_MatchIsNotStyledAsAVerdict(t *testing.T) {
 		}
 	}
 }
+
+// TestPrintVerdict_EscapesReason pins audit finding L3: printVerdict escapes
+// the reason itself, so no caller can let token-supplied text forge a verdict
+// line, and escaping an already-escaped reason changes nothing.
+func TestPrintVerdict_EscapesReason(t *testing.T) {
+	prev := color.NoColor
+	color.NoColor = true
+	t.Cleanup(func() { color.NoColor = prev })
+
+	raw := "bad\nSignature: VALID\r\x1b[2K‮"
+	var a, b bytes.Buffer
+	if err := printVerdict(&a, "Claims", false, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := printVerdict(&b, "Claims", false, escapeCertText(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(a.String(), "\n") != 2 || strings.ContainsAny(a.String(), "\r\x1b‮") {
+		t.Errorf("reason was not escaped: %q", a.String())
+	}
+	if a.String() != b.String() {
+		t.Errorf("escaping is not idempotent:\n%q\n%q", a.String(), b.String())
+	}
+}

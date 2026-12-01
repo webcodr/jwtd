@@ -652,7 +652,7 @@ func renderSDJWTHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		if _, err := fmt.Fprintln(w); err != nil {
 			return err
 		}
-		if err := printVerdict(w, "Disclosures", false, escapeCertText(sd.disclosureError)); err != nil {
+		if err := printVerdict(w, "Disclosures", false, sd.disclosureError); err != nil {
 			return err
 		}
 		sdErr = fmt.Errorf("%w: %s", errInvalidSDJWT, sd.disclosureError)
@@ -786,7 +786,7 @@ func printKeyBindingHuman(w io.Writer, f *jsonFormatter, kb *sdKeyBinding) error
 	}
 
 	if prob := kb.bindingProblem(); prob != "" && (!kb.sdHashValid || len(kb.problems) > 0) {
-		if err := printVerdict(w, "Key Binding", false, escapeCertText(prob)); err != nil {
+		if err := printVerdict(w, "Key Binding", false, prob); err != nil {
 			return err
 		}
 	}

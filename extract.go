@@ -52,7 +52,7 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 	}
 
 	if reason := l.sdjwtBindingFailure(); reason != "" {
-		if err := printVerdict(errw, "SD-JWT", false, escapeCertText(reason)); err != nil {
+		if err := printVerdict(errw, "SD-JWT", false, reason); err != nil {
 			return err
 		}
 		if invalid == nil {
