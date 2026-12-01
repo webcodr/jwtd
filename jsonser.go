@@ -226,6 +226,11 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 		return s, err
 	}
 	s.header = merged
+	// The merged header, so a "crit" placed in the unprotected header (where
+	// RFC 7515 forbids it) is refused too.
+	if err := checkJWSHeaderExtensions(s.header); err != nil {
+		return s, err
+	}
 
 	alg, ok := s.header["alg"].(string)
 	if !ok || alg == "" {
@@ -514,6 +519,10 @@ func parseRawCompactJWS(tokenStr string) (*parsedJWT, bool) {
 		return nil, false
 	}
 	if typ, ok := header["typ"].(string); ok && strings.EqualFold(typ, "jwt") {
+		return nil, false
+	}
+	// parseUnverifiedJWT, which runs first, reports why.
+	if checkJWSHeaderExtensions(header) != nil {
 		return nil, false
 	}
 

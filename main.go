@@ -710,6 +710,10 @@ func parseUnverifiedJWT(tokenStr string) (*parsedJWT, error) {
 	if header == nil {
 		return nil, fmt.Errorf("parsing JWT header: expected JSON object")
 	}
+	// Before the payload is decoded: under "b64": false it is not base64url.
+	if err := checkJWSHeaderExtensions(header); err != nil {
+		return nil, fmt.Errorf("parsing JWT header: %w", err)
+	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -745,6 +749,25 @@ func parseUnverifiedJWT(tokenStr string) (*parsedJWT, error) {
 		method:    method,
 		signature: signature,
 	}, nil
+}
+
+// checkJWSHeaderExtensions refuses a JWS header that needs an extension jwtd
+// does not implement. RFC 7515 §4.1.11 requires a recipient to reject a token
+// whose "crit" parameters it does not understand, and jwtd implements no JWS
+// extension, so any "crit" is refused. RFC 7797's "b64": false is refused with
+// or without "crit": such a payload is signed as its literal bytes, and every
+// JWS path here base64url-decodes it, which reported — and validated claims
+// in — a payload the issuer never signed, under a VALID signature.
+//
+// The parameter values are not quoted: the error is printed unescaped.
+func checkJWSHeaderExtensions(header map[string]any) error {
+	if _, ok := header["crit"]; ok {
+		return errors.New(`the header marks parameters as critical ("crit"), and jwtd implements no JWS extensions`)
+	}
+	if b64, ok := header["b64"]; ok && b64 != true {
+		return errors.New(`unencoded payloads ("b64": false, RFC 7797) are not supported`)
+	}
+	return nil
 }
 
 // splitCompactJWT splits a compact serialization into its three segments,
