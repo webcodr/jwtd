@@ -1205,7 +1205,7 @@ func hasVisibleFields(fields []fieldDiff, showAll bool) bool {
 }
 
 func renderFieldDiffs(w io.Writer, fields []fieldDiff, depth int, showAll bool) error {
-	indent := strings.Repeat("  ", depth)
+	indent := strings.Repeat("  ", min(depth, maxIndentDepth)) // see maxIndentDepth
 	kc := keyStyle.wrap()
 	ac := diffAddStyle.wrap()
 	rc := diffRemoveStyle.wrap()

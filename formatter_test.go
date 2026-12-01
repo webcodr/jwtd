@@ -330,3 +330,41 @@ func TestStyleMatchesColorPackage(t *testing.T) {
 		}
 	}
 }
+
+// maxLeadingSpaces returns the widest indentation of any line in s.
+func maxLeadingSpaces(s string) int {
+	widest := 0
+	for _, line := range strings.Split(s, "\n") {
+		widest = max(widest, len(line)-len(strings.TrimLeft(line, " ")))
+	}
+	return widest
+}
+
+// nestedObject returns {"a":{"a":...1...}} nested depth levels deep.
+func nestedObject(depth int) string {
+	return strings.Repeat(`{"a":`, depth) + "1" + strings.Repeat("}", depth)
+}
+
+// TestFormatter_IndentationIsCapped pins audit finding L5: indentation stops
+// growing at maxIndentDepth, so a deeply nested payload renders in output
+// linear in its size instead of lines × depth.
+func TestFormatter_IndentationIsCapped(t *testing.T) {
+	prev := color.NoColor
+	color.NoColor = true
+	t.Cleanup(func() { color.NoColor = prev })
+
+	var v any
+	if err := decodeJSON([]byte(nestedObject(500)), &v); err != nil {
+		t.Fatal(err)
+	}
+	out, err := newFormatter().Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := maxLeadingSpaces(string(out)), 2*maxIndentDepth; got != want {
+		t.Errorf("widest indentation = %d, want %d", got, want)
+	}
+	if !strings.Contains(string(out), `"a": 1`) {
+		t.Error("the innermost value must still be printed")
+	}
+}
