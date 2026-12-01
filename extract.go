@@ -52,7 +52,7 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 	}
 
 	if reason := l.sdjwtBindingFailure(); reason != "" {
-		if err := printVerdict(errw, "SD-JWT", false, escapeCertText(reason)); err != nil {
+		if err := printVerdict(errw, "SD-JWT", false, reason); err != nil {
 			return err
 		}
 		if invalid == nil {
@@ -102,8 +102,8 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 		if l.sdjwt != nil {
 			return writeSelected(w, l.sdjwt.issuer.header, sel, jsonOut)
 		}
-		if l.jweJSON != nil && len(l.header) == 0 {
-			return writeSelected(w, jweRecipientHeader(l.header, l.jweJSON, 0), sel, jsonOut)
+		if l.jweJSON != nil {
+			return writeSelected(w, jweJSONJOSEHeader(l), sel, jsonOut)
 		}
 		return writeSelected(w, l.header, sel, jsonOut)
 	case selectPayload:
@@ -214,4 +214,25 @@ func writeCompactJSON(w io.Writer, v any) error {
 		return fmt.Errorf("encoding JSON output: %w", err)
 	}
 	return nil
+}
+
+// jweJSONJOSEHeader is a JWE JSON Serialization's JOSE header — the union of
+// the protected, shared unprotected, and per-recipient headers (RFC 7516
+// §7.2.1) — as --header prints it: the recipient that decrypted, else the
+// only recipient, else one header per recipient, as for a multi-signature JWS.
+// Printing the protected header alone dropped every unprotected parameter,
+// and printing recipient [0]'s merged header picked one of several silently.
+func jweJSONJOSEHeader(l *tokenLayer) any {
+	meta := l.jweJSON
+	switch {
+	case l.decrypted && meta.decryptedIdx >= 0:
+		return jweRecipientHeader(l.header, meta, meta.decryptedIdx)
+	case len(meta.recipients) == 1:
+		return jweRecipientHeader(l.header, meta, 0)
+	}
+	hdrs := make([]any, len(meta.recipients))
+	for i := range meta.recipients {
+		hdrs[i] = jweRecipientHeader(l.header, meta, i)
+	}
+	return hdrs
 }

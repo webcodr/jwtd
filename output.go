@@ -770,6 +770,11 @@ func writeFormattedJSON(w io.Writer, pretty []byte) error {
 // reason dimmed beneath a failure. The signature and claim checks are
 // independent verdicts (see AGENTS.md) but share this rendering, so they cannot
 // drift apart visually.
+// printVerdict renders a verdict line and its reason. The reason is escaped
+// here, for every caller: reasons quote token-supplied text (claim values,
+// disclosure errors, header values), and a caller that forgot to escape one
+// could otherwise forge verdict lines. Escaping is idempotent, so a reason
+// that was already escaped is unchanged.
 func printVerdict(w io.Writer, label string, valid bool, reason string) error {
 	if valid {
 		return validStyle.fprintln(w, label+": VALID")
@@ -777,7 +782,7 @@ func printVerdict(w io.Writer, label string, valid bool, reason string) error {
 	if err := invalidStyle.fprintln(w, label+": INVALID"); err != nil {
 		return err
 	}
-	return dimStyle.fprintf(w, "  %s\n", reason)
+	return dimStyle.fprintf(w, "  %s\n", escapeCertText(reason))
 }
 
 // printSignature outputs the raw signature string in dimmed text.

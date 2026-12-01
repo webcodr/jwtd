@@ -218,8 +218,15 @@ func (f *jsonFormatter) writeColored(c colorWrap, text string) {
 // strings.Repeat allocation per line. Depths past it fall back to a loop.
 const indentSpaces = "                                                                "
 
+// maxIndentDepth caps visual indentation. Indentation is written on every
+// line, so without a cap the output grows with lines × depth: a 40 KB token
+// nested 5,000 deep rendered as 50 MB. Deeper levels still print in full,
+// at the capped indentation, so the output stays linear in the input. Real
+// payloads never get close; maxSDJWTDepth uses the same bound.
+const maxIndentDepth = 64
+
 func (f *jsonFormatter) writeIndent(depth int) {
-	width := f.Indent * depth
+	width := f.Indent * min(depth, maxIndentDepth)
 	for width > len(indentSpaces) {
 		f.out.WriteString(indentSpaces)
 		width -= len(indentSpaces)

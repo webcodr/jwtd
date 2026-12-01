@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
@@ -111,40 +112,55 @@ func openJSONJWS(jws *parsedJSONJWS, keys tokenKeys, nested bool) (*tokenLayer, 
 		return l, nil
 	}
 
-	var firstErr error
-	anyLoaded := false
-
+	// A non-string kid fails the token wherever it sits, before anything is
+	// verified, exactly as it does for a single JWS: it must not be able to
+	// become one entry's verdict while another entry decides the outcome.
 	for i := range jws.signatures {
-		s := &jws.signatures[i]
-		kid, err := headerKID(s.header)
-		if err == nil {
-			var key any
-			key, err = loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: s.method.Alg()})
-			if err == nil {
-				anyLoaded = true
-				signingInput := s.protectedB64 + "." + jws.payloadB64
-				valid, reason := verifySigningInput(s.method.Alg(), s.method, signingInput, s.signature, key)
-				s.sig = &verdict{valid: valid}
-				if !valid {
-					s.sig.reason = reason.Error()
-				}
-				continue
-			}
-			err = fmt.Errorf("error loading key: %w", err)
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-		if len(jws.signatures) > 1 {
-			s.sig = &verdict{valid: false, reason: err.Error()}
+		if _, err := headerKID(jws.signatures[i].header); err != nil {
+			return nil, fmt.Errorf("signature verification: signature [%d]: %w", i, err)
 		}
 	}
 
-	if !anyLoaded && firstErr != nil {
-		// Clear per-entry verdicts when no signature could even load a key so
-		// the hard error (or nested fallback skip) applies cleanly.
+	// In a General JWS each entry may be from a different signer, so an entry
+	// the key does not apply to — no entry of a JWK Set matches it, or the key
+	// type cannot verify its alg — is left unchecked rather than INVALID: one
+	// party's key must be able to verify that party's signature. The payload
+	// is shared by every entry, so an unchecked entry cannot vouch for
+	// anything. A key that applies and does not verify is still INVALID, and
+	// a token on which no entry could be checked still fails below.
+	multi := len(jws.signatures) > 1
+	var firstErr error
+	checked := false
+	for i := range jws.signatures {
+		s := &jws.signatures[i]
+		kid, _ := headerKID(s.header)
+		alg := s.method.Alg()
+		key, err := loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: alg})
+		if err == nil && multi && !slices.Contains(validMethodsForKey(publicKeyForVerification(key)), alg) {
+			err = fmt.Errorf("the key cannot verify %s signatures", alg)
+		} else if err != nil {
+			err = fmt.Errorf("error loading key: %w", err)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			s.skipped = err.Error()
+			continue
+		}
+		checked = true
+		valid, reason := verifySigningInput(alg, s.method, s.protectedB64+"."+jws.payloadB64, s.signature, key)
+		s.sig = &verdict{valid: valid}
+		if !valid {
+			s.sig.reason = reason.Error()
+		}
+	}
+
+	if !checked {
+		// Nothing was checked: the hard error (or nested fallback skip)
+		// applies to the token as a whole, not entry by entry.
 		for i := range jws.signatures {
-			jws.signatures[i].sig = nil
+			jws.signatures[i].skipped = ""
 		}
 		switch {
 		case !nested:
@@ -330,19 +346,29 @@ func openPlaintext(plaintext []byte, keys tokenKeys) (*tokenLayer, error) {
 			return openJSONJWE(token, jwe, jweHeader, jweMeta, keys, true)
 		}
 	}
-	if isSDJWTBytes(plaintext) {
-		if sd, err := parseSDJWT(string(plaintext)); err == nil {
+	// A compact token is opened only when it is nothing but compact-token
+	// characters, once surrounding whitespace is trimmed (a token encrypted
+	// with a trailing newline still opens). The top-level token passes through
+	// sanitizeToken, but a plaintext does not, and base64 decoding skips CR
+	// and LF: a newline inside a segment parsed, and the raw segment — a
+	// signature, an SD-JWT part — reached the terminal unescaped.
+	candidate := bytes.TrimSpace(plaintext)
+	if !isCompactTokenBytes(candidate) {
+		return nil, nil
+	}
+	if isSDJWTBytes(candidate) {
+		if sd, err := parseSDJWT(string(candidate)); err == nil {
 			return openSDJWT(sd, keys, true)
 		}
 	}
-	if isJWEBytes(plaintext) {
-		token := string(plaintext)
+	if isJWEBytes(candidate) {
+		token := string(candidate)
 		if jwe, header, err := parseJWE(token); err == nil {
 			return openJWE(token, jwe, header, keys, true)
 		}
 	}
-	if isJWTBytes(plaintext) {
-		token := string(plaintext)
+	if isJWTBytes(candidate) {
+		token := string(candidate)
 		if p, err := parseUnverifiedJWT(token); err == nil {
 			return openJWT(p, keys, true)
 		}
@@ -351,6 +377,24 @@ func openPlaintext(plaintext []byte, keys tokenKeys) (*tokenLayer, error) {
 		}
 	}
 	return nil, nil
+}
+
+// isCompactTokenBytes reports whether b consists only of the characters a
+// compact JWS, JWE, or SD-JWT is made of: the base64url alphabet, '.', and '~'.
+func isCompactTokenBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if !isBase64URLByte(c) && c != '.' && c != '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func isBase64URLByte(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '_'
 }
 
 // innermost returns the deepest layer that opened.
@@ -367,6 +411,7 @@ const (
 	reasonClaimsEncrypted    = "the JWE payload is encrypted; pass --key to decrypt it"
 	reasonNestedUndecrypted  = "a nested JWE could not be decrypted"
 	reasonPayloadNotClaimSet = "the decrypted payload is not a JSON claims set"
+	reasonJWSNotClaimSet     = "the JWS payload is not a JSON claims set"
 )
 
 // claimsTarget returns the innermost claims set: a JWS's claims, or a decrypted
@@ -376,13 +421,13 @@ func (l *tokenLayer) claimsTarget() (jwt.MapClaims, string) {
 	in := l.innermost()
 	if in.jws != nil {
 		if in.jws.claims == nil {
-			return nil, reasonPayloadNotClaimSet
+			return nil, reasonJWSNotClaimSet
 		}
 		return in.jws.claims, ""
 	}
 	if in.jsonJWS != nil {
 		if in.jsonJWS.claims == nil {
-			return nil, reasonPayloadNotClaimSet
+			return nil, reasonJWSNotClaimSet
 		}
 		return in.jsonJWS.claims, ""
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"encoding/base64"
@@ -688,4 +689,205 @@ func TestSameKey(t *testing.T) {
 			t.Errorf("%s: sameKey = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// TestJSONSer_MultiSignaturePartialKey pins audit finding M1. One party's key
+// verifies that party's signature on a General JWS; entries the key does not
+// apply to are reported unchecked, not INVALID. A malformed kid anywhere is
+// still a hard error, and a key that applies to no entry still fails.
+func TestJSONSer_MultiSignaturePartialKey(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	ecKey := generateECKey(t)
+	mk := func(ecKID any) string {
+		return makeGeneralJWSJSON(t, []byte(`{"sub":"multi"}`), []struct {
+			protected   map[string]any
+			unprotected map[string]any
+			method      jwt.SigningMethod
+			key         any
+		}{
+			{protected: map[string]any{"alg": "RS256"}, unprotected: map[string]any{"kid": "rsa-1"}, method: jwt.SigningMethodRS256, key: rsaKey},
+			{protected: map[string]any{"alg": "ES256"}, unprotected: map[string]any{"kid": ecKID}, method: jwt.SigningMethodES256, key: ecKey},
+		})
+	}
+	tok := mk("ec-1")
+	rsaOnlySet := writeJWKSetFile(t, "rsa-only.json",
+		jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "rsa-1", Use: "sig", Algorithm: "RS256"})
+	rsaPEM := writeRSAPublicKeyFile(t, &rsaKey.PublicKey)
+
+	for name, key := range map[string]string{"JWK Set without the co-signer": rsaOnlySet, "single PEM key": rsaPEM} {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := runCLI(t, "--color=never", "--key", key, tok)
+			if err != nil {
+				t.Fatalf("err = %v, want success\n%s", err, out)
+			}
+			assertOutputContains(t, out, "Signature: VALID", "Signature: not checked")
+			if strings.Contains(out, "INVALID") {
+				t.Errorf("an entry the key does not apply to must not be INVALID:\n%s", out)
+			}
+
+			jsonOut, _, err := runCLI(t, "--json", "--key", key, tok)
+			if err != nil {
+				t.Fatalf("--json err = %v", err)
+			}
+			var m map[string]any
+			if err := decodeJSON([]byte(jsonOut), &m); err != nil {
+				t.Fatal(err)
+			}
+			sigs := m["signatures"].([]any)
+			s0, s1 := sigs[0].(map[string]any), sigs[1].(map[string]any)
+			if s0["signatureValid"] != true || s1["signatureValid"] != nil || s1["signatureSkipped"] == nil {
+				t.Errorf("signatures = %#v", sigs)
+			}
+		})
+	}
+
+	// A key that applies and does not verify is still INVALID.
+	wrongEC := generateECKey(t)
+	bothSet := writeJWKSetFile(t, "both.json",
+		jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "rsa-1", Use: "sig", Algorithm: "RS256"},
+		jose.JSONWebKey{Key: &wrongEC.PublicKey, KeyID: "ec-1", Use: "sig", Algorithm: "ES256"})
+	out, _, err := runCLI(t, "--color=never", "--key", bothSet, tok)
+	if !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("wrong co-signer key: err = %v, want errInvalidSignature\n%s", err, out)
+	}
+
+	// A key that applies to no entry fails as a whole.
+	otherSet := writeJWKSetFile(t, "other.json",
+		jose.JSONWebKey{Key: &wrongEC.PublicKey, KeyID: "nobody", Use: "sig", Algorithm: "ES256"})
+	if _, _, err := runCLI(t, "--key", otherSet, tok); err == nil || !strings.Contains(err.Error(), "signature verification") {
+		t.Fatalf("no applicable entry: err = %v, want a signature verification error", err)
+	}
+
+	// A non-string kid is a hard error even when another entry verifies.
+	if _, _, err := runCLI(t, "--key", rsaOnlySet, mk(123)); !errors.Is(err, errNonStringKID) {
+		t.Fatalf("non-string kid: err = %v, want errNonStringKID", err)
+	}
+}
+
+// TestJSONSer_JWEPartsMustBeStrictBase64URL pins that iv, ciphertext, tag, and
+// encrypted_key carry nothing but base64url text, as protected and aad already
+// had to: go-jose's decoder skips the CR and LF that would otherwise pass.
+func TestJSONSer_JWEPartsMustBeStrictBase64URL(t *testing.T) {
+	key := generateRSAKey(t)
+	tok := encryptMultiJWEJSON(t,
+		[]jose.Recipient{{Algorithm: jose.RSA_OAEP_256, Key: &key.PublicKey}}, []byte(`{"sub":"x"}`), nil)
+	for _, member := range []string{"iv", "ciphertext", "tag", "encrypted_key"} {
+		prefix := `"` + member + `":"`
+		if !strings.Contains(tok, prefix) {
+			t.Fatalf("fixture has no %s: %s", member, tok)
+		}
+		tampered := strings.Replace(tok, prefix, prefix+`\r\n`, 1)
+		_, _, err := runCLI(t, tampered)
+		if err == nil || !strings.Contains(err.Error(), member) {
+			t.Errorf("%s with CR/LF: err = %v, want a refusal naming it", member, err)
+		}
+	}
+}
+
+// TestJSONSer_AuditL4 pins the JSON Serialization polish of audit finding L4.
+func TestJSONSer_AuditL4(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	hmacKey := []byte("0123456789abcdef0123456789abcdef")
+
+	t.Run("a: typ application/jwt is held to the JWT rules", func(t *testing.T) {
+		tok := signCompactRawJWS(t, map[string]any{"alg": "HS256", "typ": "application/jwt"}, []byte("not json"), jwt.SigningMethodHS256, hmacKey)
+		if _, _, err := runCLI(t, tok); err == nil {
+			t.Fatal("a token typed application/jwt with a non-JSON payload must not decode as a raw JWS")
+		}
+	})
+
+	t.Run("b: a raw JWS payload is not called decrypted", func(t *testing.T) {
+		tok := signCompactRawJWS(t, map[string]any{"alg": "HS256"}, []byte("not json"), jwt.SigningMethodHS256, hmacKey)
+		_, _, err := runCLI(t, "--claim", "sub", tok)
+		if err == nil || err.Error() != reasonJWSNotClaimSet {
+			t.Fatalf("err = %v, want %q", err, reasonJWSNotClaimSet)
+		}
+	})
+
+	t.Run("d: an explicitly empty protected header is kept in --json", func(t *testing.T) {
+		tok := makeFlattenedJWSJSON(t, map[string]any{}, map[string]any{"alg": "HS256"}, []byte(`{"sub":"x"}`), jwt.SigningMethodHS256, hmacKey)
+		out, _, err := runCLI(t, "--json", tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out = compactJSONText(t, out); !strings.Contains(out, `"protectedHeader":{}`) {
+			t.Errorf("--json dropped the empty protected header: %s", out)
+		}
+	})
+
+	k1, k2 := generateRSAKey(t), generateDistinctRSAKey(t)
+	multi := encryptMultiJWEJSON(t, []jose.Recipient{
+		{Algorithm: jose.RSA_OAEP_256, Key: &k1.PublicKey, KeyID: "enc-1"},
+		{Algorithm: jose.RSA_OAEP_256, Key: &k2.PublicKey, KeyID: "enc-2"},
+	}, []byte(`{"sub":"x"}`), nil)
+
+	t.Run("e: a multi-recipient JWE has no single encrypted key size", func(t *testing.T) {
+		out, _, err := runCLI(t, "--json", multi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := decodeJSON([]byte(out), &m); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := m["encrypted"].(map[string]any)["encryptedKeyBytes"]; ok {
+			t.Errorf("encrypted.encryptedKeyBytes reported for a multi-recipient JWE: %s", out)
+		}
+		compact := encryptJWE(t, rsaKey, []byte(`{"sub":"x"}`))
+		out, _, _ = runCLI(t, "--json", compact)
+		if out = compactJSONText(t, out); !strings.Contains(out, `"encryptedKeyBytes":256`) {
+			t.Errorf("a compact JWE must still report its encrypted key size: %s", out)
+		}
+	})
+
+	t.Run("f: --header prints the JOSE header of a JWE JSON", func(t *testing.T) {
+		out, _, err := runCLI(t, "--header", "--json", multi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out, "[") || !strings.Contains(out, `"kid":"enc-1"`) || !strings.Contains(out, `"kid":"enc-2"`) || strings.Count(out, `"enc":"A256GCM"`) != 2 {
+			t.Errorf("undecrypted multi-recipient --header = %s, want one merged header per recipient", out)
+		}
+		out, _, err = runCLI(t, "--header", "--json", "--key", writeKeyFile(t, k2), multi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(out, "[") || !strings.Contains(out, `"kid":"enc-2"`) || !strings.Contains(out, `"enc":"A256GCM"`) {
+			t.Errorf("decrypted --header = %s, want the decrypting recipient's merged header", out)
+		}
+	})
+
+	t.Run("c: x5c outside the protected header is shown", func(t *testing.T) {
+		chain := newTestCertChain(t, "leaf.example")
+		x5c, err := json.Marshal(chain.x5c())
+		if err != nil {
+			t.Fatal(err)
+		}
+		withShared := strings.Replace(multi, `"recipients":`, `"unprotected":{"x5c":`+string(x5c)+`},"recipients":`, 1)
+		out, _, err := runCLI(t, "--color=never", withShared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOutputContains(t, out, "Shared Unprotected Header", "Certificates", "CN=leaf.example")
+		jsonOut, _, _ := runCLI(t, "--json", withShared)
+		if jsonOut = compactJSONText(t, jsonOut); !strings.Contains(jsonOut, `"certificates":[`) {
+			t.Errorf("--json omitted certificates from the shared unprotected header: %s", jsonOut)
+		}
+
+		withRecipient := strings.Replace(multi, `"kid":"enc-2"`, `"kid":"enc-2","x5c":`+string(x5c), 1)
+		out, _, err = runCLI(t, "--color=never", withRecipient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOutputContains(t, out, "Recipients", "Certificates", "CN=leaf.example")
+	})
+}
+
+func compactJSONText(t *testing.T, s string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(s)); err != nil {
+		t.Fatalf("compacting %q: %v", s, err)
+	}
+	return buf.String()
 }

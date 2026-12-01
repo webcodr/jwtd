@@ -163,8 +163,19 @@ func runStream(in io.Reader, out, errw io.Writer, opts decodeOptions) error {
 		}
 
 		processed++
-		var buf bytes.Buffer
-		perr := processToken(&buf, errw, token, opts)
+		var buf, ebuf bytes.Buffer
+		perr := processToken(&buf, &ebuf, token, opts)
+		// Verdicts and notes a token writes to stderr are labelled with its
+		// line: when extraction withholds a failed token's stdout, they are
+		// all that is left of it, and nothing else says which line failed.
+		if ebuf.Len() > 0 {
+			if _, err := fmt.Fprintf(errw, "Line %d:\n", lineNum); err != nil {
+				return err
+			}
+			if _, err := errw.Write(ebuf.Bytes()); err != nil {
+				return err
+			}
+		}
 		if buf.Len() > 0 {
 			if emitted > 0 && !opts.jsonOut && opts.sel.kind != selectClaim {
 				if _, err := fmt.Fprintln(out); err != nil {
@@ -218,36 +229,23 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (line string, eof bool, err 
 	var buf bytes.Buffer
 	for {
 		chunk, sliceErr := r.ReadSlice('\n')
-		if buf.Len()+len(chunk) > maxBytes+1 {
-			// Check whether the extra byte is merely a trailing '\n' or '\r\n'.
-			trimmed := bytes.TrimRight(chunk, "\r\n")
-			if buf.Len()+len(trimmed) > maxBytes {
-				return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
-			}
-		}
 		buf.Write(chunk)
-
-		if sliceErr == nil {
-			s := strings.TrimRight(buf.String(), "\r\n")
-			if len(s) > maxBytes {
-				return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
-			}
-			return s, false, nil
+		// A trailing CR/LF is not part of the line, so it does not count
+		// against the limit — wherever the reader's buffer boundary fell. The
+		// raw cap keeps a run of CRs from buffering without bound.
+		if buf.Len() > maxBytes+2 || len(bytes.TrimRight(buf.Bytes(), "\r\n")) > maxBytes {
+			return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
 		}
-		if errors.Is(sliceErr, bufio.ErrBufferFull) {
-			if buf.Len() > maxBytes {
-				return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
-			}
+		switch {
+		case sliceErr == nil:
+			return strings.TrimRight(buf.String(), "\r\n"), false, nil
+		case errors.Is(sliceErr, bufio.ErrBufferFull):
 			continue
+		case errors.Is(sliceErr, io.EOF):
+			return strings.TrimRight(buf.String(), "\r\n"), true, nil
+		default:
+			return "", false, fmt.Errorf("reading stdin: %w", sliceErr)
 		}
-		if errors.Is(sliceErr, io.EOF) {
-			s := strings.TrimRight(buf.String(), "\r\n")
-			if len(s) > maxBytes {
-				return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
-			}
-			return s, true, nil
-		}
-		return "", false, fmt.Errorf("reading stdin: %w", sliceErr)
 	}
 }
 
@@ -291,10 +289,14 @@ func runInteractiveLines(nextLine func() (string, error), out, errw io.Writer, o
 			continue
 		}
 
-		if perr := processToken(out, errw, token, opts); perr != nil {
+		var buf bytes.Buffer
+		if perr := processToken(&buf, errw, token, opts); perr != nil {
 			_ = printExecutionError(errw, perr)
 		}
-		if !opts.jsonOut && opts.sel.kind != selectClaim {
+		_, _ = out.Write(buf.Bytes())
+		// The blank line separates decoded tokens; a token that wrote nothing
+		// (a withheld extraction, a parse error) gets none.
+		if buf.Len() > 0 && !opts.jsonOut && opts.sel.kind != selectClaim {
 			_, _ = fmt.Fprintln(out)
 		}
 	}

@@ -286,15 +286,23 @@ func readDiffTokens(args []string) (string, string, error) {
 	if args[0] == "-" && args[1] == "-" {
 		return "", "", errors.New("at most one token may be read from stdin")
 	}
-	tokenA, err := readDiffToken(args[0], "A")
-	if err != nil {
-		return "", "", err
+	// Argument tokens are resolved before stdin, so an empty argument fails
+	// before the user is prompted for the other token.
+	labels := [2]string{"A", "B"}
+	var tokens [2]string
+	for _, fromStdin := range []bool{false, true} {
+		for i, arg := range args[:2] {
+			if (arg == "-") != fromStdin {
+				continue
+			}
+			tok, err := readDiffToken(arg, labels[i])
+			if err != nil {
+				return "", "", err
+			}
+			tokens[i] = tok
+		}
 	}
-	tokenB, err := readDiffToken(args[1], "B")
-	if err != nil {
-		return "", "", err
-	}
-	return tokenA, tokenB, nil
+	return tokens[0], tokens[1], nil
 }
 
 func readDiffToken(arg, label string) (string, error) {

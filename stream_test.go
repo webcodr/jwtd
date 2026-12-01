@@ -273,3 +273,61 @@ func TestInteractiveLoop_MultipleTokensErrorsAndExitTriggers(t *testing.T) {
 		})
 	}
 }
+
+// TestReadBoundedLine_TrailingCRAtBufferBoundary pins audit finding L1: a line
+// of exactly maxBytes whose CR lands at the end of a reader buffer is within
+// the limit, as it is anywhere else.
+func TestReadBoundedLine_TrailingCRAtBufferBoundary(t *testing.T) {
+	const max = 15 // bufio's minimum buffer is 16: 15 bytes plus the CR fill it
+	line := strings.Repeat("a", max)
+	br := bufio.NewReaderSize(strings.NewReader(line+"\r\n"+"next\n"), 16)
+	got, eof, err := readBoundedLine(br, max)
+	if err != nil || got != line || eof {
+		t.Fatalf("got (%q, %v, %v), want (%q, false, nil)", got, eof, err, line)
+	}
+	if got, _, err := readBoundedLine(br, max); err != nil || got != "next" {
+		t.Fatalf("next line: got (%q, %v)", got, err)
+	}
+
+	for name, input := range map[string]string{
+		"one byte over":  strings.Repeat("a", max+1) + "\r\n",
+		"a flood of CRs": strings.Repeat("\r", 1000) + "\n",
+	} {
+		br := bufio.NewReaderSize(strings.NewReader(input), 16)
+		if _, _, err := readBoundedLine(br, max); err == nil || !strings.Contains(err.Error(), "byte limit") {
+			t.Errorf("%s: err = %v, want the byte limit error", name, err)
+		}
+	}
+}
+
+// TestStream_ExtractionVerdictsNameTheirLine pins that a failed extraction,
+// whose stdout is withheld, is identified on stderr by its line.
+func TestStream_ExtractionVerdictsNameTheirLine(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	pubFile := writeRSAPublicKeyFile(t, &rsaKey.PublicKey)
+	good := signJWT(t, rsaKey, jwt.MapClaims{"sub": "alice"})
+	bad := signJWT(t, generateDistinctRSAKey(t), jwt.MapClaims{"sub": "mallory"})
+
+	_, stderr, err := runCLIWithStdin(t, good+"\n\n"+bad+"\n", "--stream", "--color=never", "--key", pubFile, "--claim", "sub")
+	if !errors.Is(err, errStreamFailed) {
+		t.Fatalf("err = %v, want errStreamFailed", err)
+	}
+	if !strings.Contains(stderr, "Line 3:\nSignature: INVALID") {
+		t.Errorf("stderr = %q, want the verdict labelled with line 3", stderr)
+	}
+}
+
+// TestInteractive_FailedTokenPrintsNoSeparator pins that a token which wrote
+// nothing to stdout is not followed by a blank separator line.
+func TestInteractive_FailedTokenPrintsNoSeparator(t *testing.T) {
+	inputs := []string{"not-a-token", makeJWT(`{"alg":"HS256"}`, `{"sub":"x"}`, "c2ln"), ""}
+	idx := 0
+	next := func() (string, error) { idx++; return inputs[idx-1], nil }
+	var out, errBuf bytes.Buffer
+	if err := runInteractiveLines(next, &out, &errBuf, decodeOptions{sel: selection{kind: selectPayload}}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(out.String(), "\n") {
+		t.Errorf("a failed token left a blank line: %q", out.String())
+	}
+}

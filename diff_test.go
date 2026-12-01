@@ -875,3 +875,39 @@ func TestDiff_JWEJSONSerializationFields(t *testing.T) {
 		t.Errorf("want equal=false with jsonSerialization fields: %s", jsonOut)
 	}
 }
+
+// TestDiff_IndentationIsCapped pins audit finding L5 for the diff renderer.
+func TestDiff_IndentationIsCapped(t *testing.T) {
+	deep := func(leaf string) string {
+		payload := strings.Repeat(`{"a":`, 500) + leaf + strings.Repeat("}", 500)
+		return makeJWT(`{"alg":"HS256"}`, payload, "c2ln")
+	}
+	out, _, err := runDiffCLI(t, "--color=never", deep("1"), deep("2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := maxLeadingSpaces(out); got > 2*maxIndentDepth+4 {
+		t.Errorf("widest indentation = %d, want at most %d", got, 2*maxIndentDepth+4)
+	}
+	assertOutputContains(t, out, "1", "2")
+}
+
+// TestReadDiffTokens_ArgumentsBeforeStdin pins audit finding L6: an empty
+// argument token is reported before stdin is read or a prompt is shown.
+func TestReadDiffTokens_ArgumentsBeforeStdin(t *testing.T) {
+	tok := makeJWT(`{"alg":"HS256"}`, `{"sub":"x"}`, "c2ln")
+	for _, args := range [][]string{{"-", ""}, {"", "-"}} {
+		label := "token B"
+		if args[0] == "" {
+			label = "token A"
+		}
+		_, _, err := readDiffTokens(args)
+		if !errors.Is(err, errNoToken) || !strings.HasPrefix(err.Error(), label) {
+			t.Errorf("readDiffTokens(%q) err = %v, want %s: %v", args, err, label, errNoToken)
+		}
+	}
+	a, b, err := readDiffTokens([]string{tok, " Bearer " + tok})
+	if err != nil || a != tok || b != tok {
+		t.Errorf("two argument tokens: (%q, %q, %v)", a, b, err)
+	}
+}

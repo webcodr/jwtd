@@ -177,3 +177,40 @@ func TestTokenLayer_SignatureFailureAndHasJWS(t *testing.T) {
 		t.Errorf("a JWE claims set has no JWS and no signature failure")
 	}
 }
+
+// TestOpenPlaintext_CompactTokensAreStrict pins audit finding M5. A decrypted
+// plaintext skips sanitizeToken, and base64 decoding skips CR and LF, so a line
+// break inside a nested token's segment used to parse and reach the terminal
+// raw. Such a plaintext is now shown as text; a token that is merely followed
+// by a newline still opens.
+func TestOpenPlaintext_CompactTokensAreStrict(t *testing.T) {
+	encKey := generateRSAKey(t)
+	keyFile := writeKeyFile(t, encKey)
+	inner := signJWT(t, generateRSAKey(t), jwt.MapClaims{"sub": "nested"})
+	dot := strings.LastIndexByte(inner, '.')
+
+	for name, plaintext := range map[string]string{
+		"LF in the signature": inner[:dot+5] + "\n" + inner[dot+5:],
+		"CR in the signature": inner[:dot+5] + "\r" + inner[dot+5:],
+		"LF in an SD-JWT":     inner + "~\n~",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := runCLI(t, "--color=never", "--key", keyFile, encryptJWE(t, encKey, []byte(plaintext)))
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.Contains(out, "(nested") {
+				t.Errorf("a plaintext with a line break inside a segment must not open as a token:\n%s", out)
+			}
+			if strings.Contains(out, "\r") {
+				t.Errorf("a raw CR reached the output: %q", out)
+			}
+		})
+	}
+
+	out, _, err := runCLI(t, "--color=never", "--key", keyFile, encryptJWE(t, encKey, []byte(inner+"\r\n")))
+	if err != nil {
+		t.Fatalf("trailing newline: err = %v", err)
+	}
+	assertOutputContains(t, out, "Decrypted Payload (nested JWT)", `"sub": "nested"`)
+}

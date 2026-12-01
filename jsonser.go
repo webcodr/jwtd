@@ -38,6 +38,10 @@ type jwsJSONSignature struct {
 	sigB64       string
 	signature    []byte
 	sig          *verdict
+	// skipped is why this entry was not checked although a key was given: the
+	// key does not apply to it (see openJSONJWS). Only multi-signature tokens
+	// have unchecked entries.
+	skipped string
 }
 
 // parsedJSONJWS is a decoded RFC 7515 §7.2 Flattened or General JWS JSON
@@ -256,6 +260,27 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 	return s, nil
 }
 
+// optionalMap returns a pointer to m, or nil when m is absent (nil), so an
+// empty-but-present map survives omitempty.
+func optionalMap(m map[string]any) *map[string]any {
+	if m == nil {
+		return nil
+	}
+	return &m
+}
+
+// isBase64URLText reports whether s is unpadded base64url text. go-jose decodes
+// the JWE parts with a decoder that skips CR and LF, so without this check
+// they could carry line breaks into everything that handles the raw text.
+func isBase64URLText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isBase64URLByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // sameKey reports whether two loaded keys are the same key. Every key type the
 // loaders return is a []byte secret or a standard library key with an Equal
 // method; anything else is never treated as a duplicate, so the worst a new
@@ -353,6 +378,9 @@ func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption,
 		if !ok {
 			return nil, nil, nil, errors.New(`parsing JWE JSON: "iv" must be a base64url string`)
 		}
+		if !isBase64URLText(s) {
+			return nil, nil, nil, errors.New(`parsing JWE JSON: "iv" must be a base64url string`)
+		}
 		meta.iv = s
 	}
 	if rawCT, present := raw["ciphertext"]; present {
@@ -360,11 +388,17 @@ func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption,
 		if !ok {
 			return nil, nil, nil, errors.New(`parsing JWE JSON: "ciphertext" must be a base64url string`)
 		}
+		if !isBase64URLText(s) {
+			return nil, nil, nil, errors.New(`parsing JWE JSON: "ciphertext" must be a base64url string`)
+		}
 		meta.ciphertext = s
 	}
 	if rawTag, present := raw["tag"]; present {
 		s, ok := rawTag.(string)
 		if !ok {
+			return nil, nil, nil, errors.New(`parsing JWE JSON: "tag" must be a base64url string`)
+		}
+		if !isBase64URLText(s) {
 			return nil, nil, nil, errors.New(`parsing JWE JSON: "tag" must be a base64url string`)
 		}
 		meta.tag = s
@@ -407,6 +441,9 @@ func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption,
 				if !ok {
 					return nil, nil, nil, fmt.Errorf(`parsing JWE JSON: recipients[%d] "encrypted_key" must be a string`, i)
 				}
+				if !isBase64URLText(ek) {
+					return nil, nil, nil, fmt.Errorf(`parsing JWE JSON: recipients[%d] "encrypted_key" must be a base64url string`, i)
+				}
 				r.encryptedKey = ek
 			}
 			if _, err := mergeDisjointHeaders(protected, meta.unprotected, r.header); err != nil {
@@ -428,6 +465,9 @@ func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption,
 			ek, ok := raw["encrypted_key"].(string)
 			if !ok {
 				return nil, nil, nil, errors.New(`parsing JWE JSON: "encrypted_key" must be a string`)
+			}
+			if !isBase64URLText(ek) {
+				return nil, nil, nil, errors.New(`parsing JWE JSON: "encrypted_key" must be a base64url string`)
 			}
 			r.encryptedKey = ek
 		}
@@ -595,7 +635,9 @@ func parseRawCompactJWS(tokenStr string) (*parsedJWT, bool) {
 	if err := decodeJSON(headerData, &header); err != nil || header == nil {
 		return nil, false
 	}
-	if typ, ok := header["typ"].(string); ok && strings.EqualFold(typ, "jwt") {
+	// A token that declares itself a JWT ("JWT", or its media type
+	// "application/jwt", RFC 7519 §5.1) is held to the JWT rules.
+	if typ, ok := header["typ"].(string); ok && (strings.EqualFold(typ, "jwt") || strings.EqualFold(typ, "application/jwt")) {
 		return nil, false
 	}
 	// parseUnverifiedJWT, which runs first, reports why.
@@ -724,6 +766,11 @@ func renderJSONJWSHuman(w io.Writer, f *jsonFormatter, l *tokenLayer) error {
 		if err := printSignature(w, s.sigB64); err != nil {
 			return err
 		}
+		if s.skipped != "" {
+			if err := dimStyle.fprintf(w, "Signature: not checked\n  %s\n", escapeCertText(s.skipped)); err != nil {
+				return err
+			}
+		}
 		if s.sig != nil {
 			if err := printVerdict(w, "Signature", s.sig.valid, s.sig.reason); err != nil {
 				return err
@@ -772,6 +819,10 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 		if _, err := fmt.Fprintln(w); err != nil {
 			return err
 		}
+		// x5c may sit in any part of the JOSE header, not only the protected one.
+		if err := printCertificates(w, summarizeX5C(meta.unprotected)); err != nil {
+			return err
+		}
 	}
 	if meta.aad != "" {
 		if err := labelStyle.fprintln(w, "AAD"); err != nil {
@@ -804,6 +855,9 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 					return fmt.Errorf("formatting recipient header: %w", err)
 				}
 				if err := writeFormattedJSON(w, pretty); err != nil {
+					return err
+				}
+				if err := printCertificates(w, summarizeX5C(r.header)); err != nil {
 					return err
 				}
 			}
@@ -842,11 +896,15 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 // --- JSON Renderers ----------------------------------------------------------
 
 type jwsJSONSigOut struct {
-	ProtectedHeader map[string]any `json:"protectedHeader,omitempty"`
-	Header          map[string]any `json:"header,omitempty"`
-	Certificates    []certJSON     `json:"certificates,omitempty"`
-	Signature       string         `json:"signature"`
-	SignatureValid  *bool          `json:"signatureValid,omitempty"`
+	// A pointer so an explicitly empty protected header ("e30", {}) is kept,
+	// separate from an absent one.
+	ProtectedHeader *map[string]any `json:"protectedHeader,omitempty"`
+	Header          map[string]any  `json:"header,omitempty"`
+	Certificates    []certJSON      `json:"certificates,omitempty"`
+	Signature       string          `json:"signature"`
+	SignatureValid  *bool           `json:"signatureValid,omitempty"`
+	// SignatureSkipped says why a key was given but this entry not checked.
+	SignatureSkipped string `json:"signatureSkipped,omitempty"`
 }
 
 type jwsJSONOut struct {
@@ -859,6 +917,7 @@ type jwsJSONOut struct {
 type jweJSONRecipientOut struct {
 	Header            map[string]any `json:"header,omitempty"`
 	EncryptedKeyBytes int            `json:"encryptedKeyBytes"`
+	Certificates      []certJSON     `json:"certificates,omitempty"`
 }
 
 func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
@@ -876,10 +935,11 @@ func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 	sigs := make([]jwsJSONSigOut, 0, len(jws.signatures))
 	for _, s := range jws.signatures {
 		entry := jwsJSONSigOut{
-			ProtectedHeader: s.protected,
-			Header:          s.unprotected,
-			Certificates:    certificatesJSON(s.header),
-			Signature:       s.sigB64,
+			ProtectedHeader:  optionalMap(s.protected),
+			Header:           s.unprotected,
+			Certificates:     certificatesJSON(s.header),
+			Signature:        s.sigB64,
+			SignatureSkipped: s.skipped,
 		}
 		if s.sig != nil {
 			v := s.sig.valid
@@ -895,9 +955,9 @@ func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 }
 
 func jsonJWEParts(meta *jweJSONSerialization) *jweEncrypted {
-	ekBytes := 0
+	var ekBytes *int
 	if len(meta.recipients) == 1 {
-		ekBytes = base64URLLen(meta.recipients[0].encryptedKey)
+		ekBytes = intPtr(base64URLLen(meta.recipients[0].encryptedKey))
 	}
 	return &jweEncrypted{
 		EncryptedKeyBytes: ekBytes,
@@ -913,6 +973,7 @@ func jsonJWERecipientsOut(meta *jweJSONSerialization) []jweJSONRecipientOut {
 		out = append(out, jweJSONRecipientOut{
 			Header:            r.header,
 			EncryptedKeyBytes: base64URLLen(r.encryptedKey),
+			Certificates:      certificatesJSON(r.header),
 		})
 	}
 	return out

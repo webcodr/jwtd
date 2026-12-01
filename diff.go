@@ -145,7 +145,7 @@ func jweEncryptedFromToken(token string) *jweEncrypted {
 		return nil
 	}
 	return &jweEncrypted{
-		EncryptedKeyBytes: base64URLLen(parts[1]),
+		EncryptedKeyBytes: intPtr(base64URLLen(parts[1])),
 		IVBytes:           base64URLLen(parts[2]),
 		CiphertextBytes:   base64URLLen(parts[3]),
 		AuthTagBytes:      base64URLLen(parts[4]),
@@ -423,8 +423,9 @@ func perSignatureHeaders(l *tokenLayer) map[string]any {
 
 // jweSerializationFields returns the parts of a JWE JSON Serialization outside
 // the protected header: the serialization form, the shared unprotected header,
-// the AAD, and each recipient's header. Encrypted keys are left out because
-// they differ on every encryption, as they do for compact JWEs.
+// the AAD, and each recipient's header and encrypted key size. The encrypted
+// keys themselves are left out because they differ on every encryption, as
+// they do for compact JWEs.
 func jweSerializationFields(l *tokenLayer) map[string]any {
 	if l.jweJSON == nil {
 		return map[string]any{"serialization": "compact"}
@@ -439,7 +440,9 @@ func jweSerializationFields(l *tokenLayer) map[string]any {
 	}
 	recipients := map[string]any{}
 	for i, r := range meta.recipients {
-		entry := map[string]any{}
+		// The encrypted key's size, not its bytes: those differ on every
+		// encryption, while its size follows from the recipient's key.
+		entry := map[string]any{"encryptedKeyBytes": json.Number(strconv.Itoa(base64URLLen(r.encryptedKey)))}
 		if r.header != nil {
 			entry["header"] = r.header
 		}
@@ -1097,15 +1100,22 @@ func renderTokenVerdicts(w io.Writer, va, vb *verdict) error {
 
 func renderEncryptedDiff(w io.Writer, enc *encryptedDiff, showAll bool) error {
 	if enc.bothRaw && enc.partsA != nil && enc.partsB != nil {
-		rows := []struct {
+		type row struct {
 			name string
 			a, b int
-		}{
-			{"Encrypted Key", enc.partsA.EncryptedKeyBytes, enc.partsB.EncryptedKeyBytes},
-			{"IV", enc.partsA.IVBytes, enc.partsB.IVBytes},
-			{"Ciphertext", enc.partsA.CiphertextBytes, enc.partsB.CiphertextBytes},
-			{"Auth Tag", enc.partsA.AuthTagBytes, enc.partsB.AuthTagBytes},
 		}
+		var rows []row
+		// A multi-recipient JWE has no single encrypted key; its recipients'
+		// keys are compared under JSON Serialization instead of being shown
+		// here as a size of 0.
+		if ka, kb := enc.partsA.EncryptedKeyBytes, enc.partsB.EncryptedKeyBytes; ka != nil && kb != nil {
+			rows = append(rows, row{"Encrypted Key", *ka, *kb})
+		}
+		rows = append(rows,
+			row{"IV", enc.partsA.IVBytes, enc.partsB.IVBytes},
+			row{"Ciphertext", enc.partsA.CiphertextBytes, enc.partsB.CiphertextBytes},
+			row{"Auth Tag", enc.partsA.AuthTagBytes, enc.partsB.AuthTagBytes},
+		)
 		anyPrinted := false
 		for _, r := range rows {
 			if r.a == r.b && !showAll {
@@ -1195,7 +1205,7 @@ func hasVisibleFields(fields []fieldDiff, showAll bool) bool {
 }
 
 func renderFieldDiffs(w io.Writer, fields []fieldDiff, depth int, showAll bool) error {
-	indent := strings.Repeat("  ", depth)
+	indent := strings.Repeat("  ", min(depth, maxIndentDepth)) // see maxIndentDepth
 	kc := keyStyle.wrap()
 	ac := diffAddStyle.wrap()
 	rc := diffRemoveStyle.wrap()

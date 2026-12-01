@@ -52,11 +52,15 @@ type jweJSON struct {
 }
 
 type jweEncrypted struct {
-	EncryptedKeyBytes int `json:"encryptedKeyBytes"`
-	IVBytes           int `json:"ivBytes"`
-	CiphertextBytes   int `json:"ciphertextBytes"`
-	AuthTagBytes      int `json:"authTagBytes"`
+	// Nil for a multi-recipient JWE, where each recipient has its own
+	// encrypted key (reported per recipient) and there is no single size.
+	EncryptedKeyBytes *int `json:"encryptedKeyBytes,omitempty"`
+	IVBytes           int  `json:"ivBytes"`
+	CiphertextBytes   int  `json:"ciphertextBytes"`
+	AuthTagBytes      int  `json:"authTagBytes"`
 }
+
+func intPtr(n int) *int { return &n }
 
 // decodeLayerJSON writes an opened token as a single JSON object. Every key was
 // applied when the token was opened, so this only encodes: signatureValid on
@@ -220,6 +224,9 @@ func layerJSON(l *tokenLayer) any {
 	if l.jweJSON != nil {
 		out.Serialization = l.jweJSON.serialization
 		out.UnprotectedHeader = l.jweJSON.unprotected
+		// Protected and shared unprotected parameter names are disjoint, so
+		// the union holds whichever of the two carries x5c.
+		out.Certificates = certificatesJSON(jweRecipientHeader(l.header, l.jweJSON, -1))
 		if l.jweJSON.aad != "" {
 			out.AAD = string(l.jweJSON.aadBytes)
 		}
@@ -234,7 +241,7 @@ func layerJSON(l *tokenLayer) any {
 			out.Encrypted = jsonJWEParts(l.jweJSON)
 		} else if parts, ok := jweEncryptedParts(l.jweToken); ok {
 			out.Encrypted = &jweEncrypted{
-				EncryptedKeyBytes: base64URLLen(parts[1]),
+				EncryptedKeyBytes: intPtr(base64URLLen(parts[1])),
 				IVBytes:           base64URLLen(parts[2]),
 				CiphertextBytes:   base64URLLen(parts[3]),
 				AuthTagBytes:      base64URLLen(parts[4]),
