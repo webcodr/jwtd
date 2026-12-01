@@ -101,7 +101,7 @@ func newDiffCommand() *cobra.Command {
 }
 
 func printExecutionError(w io.Writer, err error) error {
-	if errors.Is(err, errInvalidSignature) || errors.Is(err, errInvalidClaims) || errors.Is(err, errTokensDiffer) {
+	if errors.Is(err, errInvalidSignature) || errors.Is(err, errInvalidClaims) || errors.Is(err, errInvalidSDJWT) || errors.Is(err, errTokensDiffer) {
 		return nil
 	}
 	_, writeErr := fmt.Fprintf(w, "Error: %v\n", err)
@@ -186,6 +186,27 @@ func run(cmd *cobra.Command, args []string) error {
 	w := cmd.OutOrStdout()
 	if quiet {
 		w = io.Discard
+	}
+
+	if isSDJWT(token) {
+		sd, err := parseSDJWT(token)
+		if err != nil {
+			return err
+		}
+		if err := checkExpectedAlg(sd.issuer.method.Alg(), expectedAlg); err != nil {
+			return err
+		}
+		l, err := openSDJWT(sd, keys, false)
+		if err != nil {
+			return err
+		}
+		if sel.active() {
+			return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
+		}
+		if jsonOut {
+			return decodeLayerJSON(w, l, checks)
+		}
+		return decodeLayerHuman(w, l, checks)
 	}
 
 	if isJWE(token) {
@@ -482,7 +503,7 @@ func checkExpectedAlg(actual, expected string) error {
 // INVALID verdict: a requested check that cannot run must not pass.
 func decodeLayerHuman(w io.Writer, l *tokenLayer, checks claimChecks) error {
 	derr := renderLayerHuman(w, newFormatter(), l)
-	if derr != nil && !errors.Is(derr, errInvalidSignature) {
+	if derr != nil && !errors.Is(derr, errInvalidSignature) && !errors.Is(derr, errInvalidSDJWT) {
 		return derr
 	}
 

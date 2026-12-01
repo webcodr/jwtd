@@ -5,6 +5,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 ## Features
 
 - Decode any JWT and display its header, payload, and signature
+- Decode RFC 9901 SD-JWTs (`<issuer-jwt>~<disclosure>~...~<kb-jwt>`), verify `_sd` / `...` digest bindings recursively, reconstruct selectively disclosed claims, and check attached Key Binding JWTs (`sd_hash`, `typ: kb+jwt`, and holder `cnf.jwk` signature once the issuer signature is verified)
 - Decode and decrypt JWE tokens with automatic format detection
 - JWS signature verification with `--key` flag
 - Signed-then-encrypted tokens (such as encrypted OIDC ID tokens): decrypt with `--key` and verify the inner signature with `--verify-key`
@@ -307,6 +308,20 @@ jwtd --key <(curl -fsSL "$(curl -fsSL https://issuer.example/.well-known/openid-
 The JWK Set entry matching the token's `kid` is used, as with a local file. `--verify-key` takes the same form for a signed-then-encrypted token, and `JWTD_KEY=<(curl ...)` works too. On Windows, download the set to a file first: `curl.exe -fsSL https://issuer.example/.well-known/jwks.json -o jwks.json`, then pass `--key jwks.json`.
 
 When a key argument is not an existing file, jwtd notes on stderr which reading it applied — literal secret or base64-decoded — so a value meant one way is never silently used another. Key files are the expected case and stay silent. The note goes to stderr, so piped stdout is unaffected.
+
+### SD-JWT (Selective Disclosure JWT, RFC 9901)
+
+Tilde-separated SD-JWTs (`<issuer-jwt>~<disclosure1>~...~` or `<issuer-jwt>~...~<kb-jwt>`) are detected automatically:
+
+```sh
+jwtd 'eyJhbGciOiJFUzI1NiIs...~WyJzYWx0IiwiZ2l2ZW5fbmFtZSIsIkphbmUiXQ~'
+jwtd --key issuer.pem 'eyJhbGciOiJFUzI1NiIs...~WyJzYWx0IiwiZ2l2ZW5fbmFtZSIsIkphbmUiXQ~eyJhbGciOiJFUzI1NiIsInR5cCI6ImtiK2p3dCJ9...'
+jwtd --key issuer.pem --claim given_name "$SD_JWT"
+```
+
+jwtd verifies every `_sd` and array `{"...": "<digest>"}` digest binding recursively (supporting `sha-256`, `sha-384`, and `sha-512` via `_sd_alg`, defaulting to `sha-256`), merges selectively disclosed claims into the displayed `Payload`, lists each disclosure in a `Disclosures` section, and notes how many undisclosed/decoy digests remain. Tampered, duplicated, conflicting, or unreferenced disclosures fail closed (`Disclosures: INVALID` and a nonzero exit status).
+
+When a Key Binding JWT is attached, jwtd checks `typ: "kb+jwt"`, required claims (`iat`, `aud`, `nonce`), and `sd_hash`. Once the issuer-signed JWT's signature verifies `VALID` against `--key`/`--verify-key`, jwtd also verifies the KB-JWT signature against the issuer-authenticated asymmetric public key in `cnf.jwk`. Without a verified issuer signature, `cnf.jwk` is untrusted and the KB-JWT signature is never reported as `VALID`. Claim validation (`--verify-claims`, `--sub`, etc.), `--payload`/`--claim` extraction, `--json`, JWE nesting, and `jwtd diff` all operate over the reconstructed claims.
 
 ### Embedded certificates (x5c)
 

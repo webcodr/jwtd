@@ -20,7 +20,7 @@ them by number.
 | 8 | Native OpenSSH public key support | Implemented in 5.10.0 |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
 | 10 | Token diffing | Implemented (unreleased) |
-| 11 | SD-JWT (RFC 9901) | Open |
+| 11 | SD-JWT (RFC 9901) | Implemented (unreleased) |
 | 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
 | 13 | JWS / JWE JSON Serialization | Open |
 | 14 | Batch / stream and looping interactive mode | Open |
@@ -156,6 +156,26 @@ and human-readable timestamp deltas (`+1h`, `-15m`, etc.) on `iat`, `exp`,
 - Exits `0` on a valid diff by default, or `1` with `--exit-code` when tokens
   differ (and `1` when any signature verification fails).
 
+### 11. SD-JWT (Selective Disclosure JWT, RFC 9901)
+
+Implemented, unreleased — `sdjwt.go` (`parseSDJWT`, `verifyKeyBindingSignature`, `renderSDJWTHuman`, `buildSDJWTJSON`), `layers.go` (`openSDJWT`)
+
+Decodes tilde-separated RFC 9901 SD-JWTs (`<issuer-jwt>~<disclosure1>~...~<kb-jwt>`),
+verifies `_sd` and array `{"...": "<digest>"}` bindings recursively (`sha-256`,
+`sha-384`, `sha-512`), merges selectively disclosed claims into the displayed
+payload, lists each disclosure alongside the undisclosed/decoy digest count, and
+renders any attached Key Binding JWT.
+
+- Fails closed (`Disclosures: INVALID` / `Key Binding: INVALID`, nonzero exit,
+  nothing printed on `--claim`/`--payload` extraction) on tampered, duplicate,
+  conflicting, reserved, or unreferenced disclosures, unsupported `_sd_alg`, or
+  invalid KB-JWT `typ`/`sd_hash`.
+- Verifies KB-JWT signatures against `cnf.jwk` (asymmetric public keys only)
+  strictly after the issuer-signed JWT verifies `VALID` against `--key` or
+  `--verify-key`.
+- Works across `--json`, `--verify-claims`, `--header`/`--payload`/`--claim`,
+  JWE nesting, and `jwtd diff`.
+
 ### 12. Inspect embedded `x5c` certificate chains
 
 Shipped in 5.10.0 — `certs.go` (`summarizeX5C`), `output.go` (`printCertificates`), `jsonout.go` (`certificatesJSON`)
@@ -173,14 +193,6 @@ against the leaf. Under `--json` the chain appears as `certificates`.
 ---
 
 ## Deeper token inspection & modern standards (medium–larger effort)
-
-### 11. SD-JWT (Selective Disclosure JWT, RFC 9901)
-
-New parser / renderer
-
-Decode tilde-separated SD-JWTs (`<issuer-jwt>~<disclosure1>~...~<kb-jwt>`),
-verify `_sd` digest bindings, show which claims were selectively disclosed, and
-render any attached Key Binding JWT.
 
 ### 13. JWS / JWE JSON Serialization (RFC 7515 / RFC 7516)
 

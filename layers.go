@@ -33,9 +33,9 @@ type verdict struct {
 	reason string
 }
 
-// tokenLayer is one layer of an opened token: a JWS, or a JWE with its
-// plaintext and, when that plaintext is itself a token, the layer it opened
-// into. Exactly one of jws and jwe is set.
+// tokenLayer is one layer of an opened token: a JWS, an SD-JWT, or a JWE with
+// its plaintext and, when that plaintext is itself a token, the layer it opened
+// into. Exactly one of jws, sdjwt, and jwe is set.
 //
 // Every decryption and every verification happens while opening, before any
 // output is written, so the human, --json, and extraction renderers share one
@@ -43,7 +43,8 @@ type verdict struct {
 // verification key that met no signature, claims that cannot be reached) up
 // front.
 type tokenLayer struct {
-	jws *parsedJWT
+	jws   *parsedJWT
+	sdjwt *parsedSDJWT
 	// sig is nil when no verification ran: no key was given, or, in fallback
 	// mode on a nested JWS, the decryption key could not be used for it.
 	sig *verdict
@@ -62,6 +63,13 @@ type tokenLayer struct {
 
 // openToken parses a compact token and opens it as the outermost layer.
 func openToken(token string, keys tokenKeys) (*tokenLayer, error) {
+	if isSDJWT(token) {
+		sd, err := parseSDJWT(token)
+		if err != nil {
+			return nil, err
+		}
+		return openSDJWT(sd, keys, false)
+	}
 	if isJWE(token) {
 		jwe, header, err := parseJWE(token)
 		if err != nil {
@@ -74,6 +82,44 @@ func openToken(token string, keys tokenKeys) (*tokenLayer, error) {
 		return nil, err
 	}
 	return openJWT(p, keys, false)
+}
+
+// openSDJWT verifies an already-parsed SD-JWT's issuer signature when a key
+// applies to it, and verifies any attached Key Binding JWT against cnf.jwk
+// once the issuer signature itself verified VALID.
+func openSDJWT(sd *parsedSDJWT, keys tokenKeys, nested bool) (*tokenLayer, error) {
+	l := &tokenLayer{sdjwt: sd}
+	keyStr, explicit := keys.verification()
+	if keyStr == "" {
+		return l, nil
+	}
+
+	kid, err := headerKID(sd.issuer.header)
+	if err == nil {
+		var key any
+		key, err = loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: sd.issuer.method.Alg()})
+		if err == nil {
+			valid, reason := verifyLoadedKeySignature(sd.issuer, key)
+			l.sig = &verdict{valid: valid}
+			if !valid {
+				l.sig.reason = reason.Error()
+			} else if sd.kb != nil {
+				verifyKeyBindingSignature(sd)
+			}
+			return l, nil
+		}
+		err = fmt.Errorf("error loading key: %w", err)
+	}
+
+	switch {
+	case !nested:
+		return nil, fmt.Errorf("signature verification: %w", err)
+	case explicit:
+		return nil, fmt.Errorf("nested SD-JWT signature verification: %w", err)
+	default:
+		l.sigSkipped = err.Error()
+		return l, nil
+	}
 }
 
 // openJWT verifies an already-parsed JWS when a key applies to it.
@@ -169,6 +215,11 @@ func decryptJWE(jwe *jose.JSONWebEncryption, header map[string]any, keyStr strin
 // returns nil and is rendered as JSON or text. Only an explicit verification
 // key's failure on a nested JWS is an error.
 func openPlaintext(plaintext []byte, keys tokenKeys) (*tokenLayer, error) {
+	if isSDJWTBytes(plaintext) {
+		if sd, err := parseSDJWT(string(plaintext)); err == nil {
+			return openSDJWT(sd, keys, true)
+		}
+	}
 	if isJWEBytes(plaintext) {
 		token := string(plaintext)
 		if jwe, header, err := parseJWE(token); err == nil {
@@ -207,6 +258,12 @@ func (l *tokenLayer) claimsTarget() (jwt.MapClaims, string) {
 	if in.jws != nil {
 		return in.jws.claims, ""
 	}
+	if in.sdjwt != nil {
+		if !in.sdjwt.disclosuresValid {
+			return nil, "SD-JWT disclosures are invalid: " + in.sdjwt.disclosureError
+		}
+		return in.sdjwt.reconstructed, ""
+	}
 	if !in.decrypted {
 		if in == l {
 			return nil, reasonClaimsEncrypted
@@ -226,14 +283,38 @@ func (l *tokenLayer) signatureFailure() *verdict {
 		if l.sig != nil && !l.sig.valid {
 			return l.sig
 		}
+		if l.sdjwt != nil && l.sdjwt.kb != nil && l.sdjwt.kb.sig != nil && !l.sdjwt.kb.sig.valid {
+			return l.sdjwt.kb.sig
+		}
 	}
 	return nil
 }
 
-// hasJWS reports whether any opened layer is a JWS.
+// sdjwtBindingFailure returns the outermost SD-JWT disclosure or KB-JWT
+// binding failure reason (excluding KB-JWT signature failures, which are
+// reported by signatureFailure), or "".
+func (l *tokenLayer) sdjwtBindingFailure() string {
+	for ; l != nil; l = l.nested {
+		if l.sdjwt == nil {
+			continue
+		}
+		if !l.sdjwt.disclosuresValid {
+			return l.sdjwt.disclosureError
+		}
+		if l.sdjwt.kb != nil {
+			if prob := l.sdjwt.kb.bindingProblem(); prob != "" {
+				return "Key Binding JWT: " + prob
+			}
+		}
+	}
+	return ""
+}
+
+// hasJWS reports whether any opened layer is a JWS (including an SD-JWT's
+// issuer-signed JWS).
 func (l *tokenLayer) hasJWS() bool {
 	for ; l != nil; l = l.nested {
-		if l.jws != nil {
+		if l.jws != nil || l.sdjwt != nil {
 			return true
 		}
 	}
