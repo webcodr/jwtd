@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -43,8 +44,9 @@ type verdict struct {
 // verification key that met no signature, claims that cannot be reached) up
 // front.
 type tokenLayer struct {
-	jws   *parsedJWT
-	sdjwt *parsedSDJWT
+	jws     *parsedJWT
+	sdjwt   *parsedSDJWT
+	jsonJWS *parsedJSONJWS
 	// sig is nil when no verification ran: no key was given, or, in fallback
 	// mode on a nested JWS, the decryption key could not be used for it.
 	sig *verdict
@@ -54,15 +56,27 @@ type tokenLayer struct {
 
 	jweToken  string
 	jwe       *jose.JSONWebEncryption
-	header    map[string]any // the JWE protected header
+	jweJSON   *jweJSONSerialization // non-nil for Flattened/General JWE JSON Serialization
+	header    map[string]any        // the JWE protected header
 	plaintext []byte
 	decrypted bool
 
 	nested *tokenLayer
 }
 
-// openToken parses a compact token and opens it as the outermost layer.
+// openToken parses a compact or JSON Serialization token and opens it as the
+// outermost layer.
 func openToken(token string, keys tokenKeys) (*tokenLayer, error) {
+	if isJSONSerialization(token) {
+		jws, jwe, jweHeader, jweMeta, err := parseJSONSerialization(token)
+		if err != nil {
+			return nil, err
+		}
+		if jws != nil {
+			return openJSONJWS(jws, keys, false)
+		}
+		return openJSONJWE(token, jwe, jweHeader, jweMeta, keys, false)
+	}
 	if isSDJWT(token) {
 		sd, err := parseSDJWT(token)
 		if err != nil {
@@ -79,9 +93,101 @@ func openToken(token string, keys tokenKeys) (*tokenLayer, error) {
 	}
 	p, err := parseUnverifiedJWT(token)
 	if err != nil {
-		return nil, err
+		if rawP, ok := parseRawCompactJWS(token); ok {
+			p = rawP
+		} else {
+			return nil, err
+		}
 	}
 	return openJWT(p, keys, false)
+}
+
+// openJSONJWS verifies each signature entry in a Flattened or General JWS JSON
+// Serialization envelope when a verification key applies.
+func openJSONJWS(jws *parsedJSONJWS, keys tokenKeys, nested bool) (*tokenLayer, error) {
+	l := &tokenLayer{jsonJWS: jws}
+	keyStr, explicit := keys.verification()
+	if keyStr == "" {
+		return l, nil
+	}
+
+	var firstErr error
+	anyLoaded := false
+
+	for i := range jws.signatures {
+		s := &jws.signatures[i]
+		kid, err := headerKID(s.header)
+		if err == nil {
+			var key any
+			key, err = loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: s.method.Alg()})
+			if err == nil {
+				anyLoaded = true
+				signingInput := s.protectedB64 + "." + jws.payloadB64
+				valid, reason := verifySigningInput(s.method.Alg(), s.method, signingInput, s.signature, key)
+				s.sig = &verdict{valid: valid}
+				if !valid {
+					s.sig.reason = reason.Error()
+				}
+				continue
+			}
+			err = fmt.Errorf("error loading key: %w", err)
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if len(jws.signatures) > 1 {
+			s.sig = &verdict{valid: false, reason: err.Error()}
+		}
+	}
+
+	if !anyLoaded && firstErr != nil {
+		// Clear per-entry verdicts when no signature could even load a key so
+		// the hard error (or nested fallback skip) applies cleanly.
+		for i := range jws.signatures {
+			jws.signatures[i].sig = nil
+		}
+		switch {
+		case !nested:
+			return nil, fmt.Errorf("signature verification: %w", firstErr)
+		case explicit:
+			return nil, fmt.Errorf("nested JWS signature verification: %w", firstErr)
+		default:
+			l.sigSkipped = firstErr.Error()
+			return l, nil
+		}
+	}
+
+	if len(jws.signatures) == 1 {
+		l.sig = jws.signatures[0].sig
+	}
+	return l, nil
+}
+
+// openJSONJWE decrypts a Flattened or General JWE JSON Serialization token
+// when a decryption key is given, and opens its plaintext when it is a token.
+func openJSONJWE(token string, jwe *jose.JSONWebEncryption, header map[string]any, meta *jweJSONSerialization, keys tokenKeys, nested bool) (*tokenLayer, error) {
+	l := &tokenLayer{jweToken: token, jwe: jwe, jweJSON: meta, header: header}
+	if keys.decrypt == "" {
+		return l, nil
+	}
+
+	plaintext, idx, err := decryptJSONJWE(jwe, header, meta, keys.decrypt)
+	if err != nil {
+		if nested {
+			return l, nil
+		}
+		return nil, err
+	}
+	meta.decryptedIdx = idx
+	l.plaintext = plaintext
+	l.decrypted = true
+
+	inner, err := openPlaintext(plaintext, keys)
+	if err != nil {
+		return nil, err
+	}
+	l.nested = inner
+	return l, nil
 }
 
 // openSDJWT verifies an already-parsed SD-JWT's issuer signature when a key
@@ -215,6 +321,15 @@ func decryptJWE(jwe *jose.JSONWebEncryption, header map[string]any, keyStr strin
 // returns nil and is rendered as JSON or text. Only an explicit verification
 // key's failure on a nested JWS is an error.
 func openPlaintext(plaintext []byte, keys tokenKeys) (*tokenLayer, error) {
+	if isJSONSerializationBytes(plaintext) {
+		token := string(bytes.TrimSpace(plaintext))
+		if jws, jwe, jweHeader, jweMeta, err := parseJSONSerialization(token); err == nil {
+			if jws != nil {
+				return openJSONJWS(jws, keys, true)
+			}
+			return openJSONJWE(token, jwe, jweHeader, jweMeta, keys, true)
+		}
+	}
 	if isSDJWTBytes(plaintext) {
 		if sd, err := parseSDJWT(string(plaintext)); err == nil {
 			return openSDJWT(sd, keys, true)
@@ -227,8 +342,12 @@ func openPlaintext(plaintext []byte, keys tokenKeys) (*tokenLayer, error) {
 		}
 	}
 	if isJWTBytes(plaintext) {
-		if p, err := parseUnverifiedJWT(string(plaintext)); err == nil {
+		token := string(plaintext)
+		if p, err := parseUnverifiedJWT(token); err == nil {
 			return openJWT(p, keys, true)
+		}
+		if rawP, ok := parseRawCompactJWS(token); ok {
+			return openJWT(rawP, keys, true)
 		}
 	}
 	return nil, nil
@@ -256,7 +375,16 @@ const (
 func (l *tokenLayer) claimsTarget() (jwt.MapClaims, string) {
 	in := l.innermost()
 	if in.jws != nil {
+		if in.jws.claims == nil {
+			return nil, reasonPayloadNotClaimSet
+		}
 		return in.jws.claims, ""
+	}
+	if in.jsonJWS != nil {
+		if in.jsonJWS.claims == nil {
+			return nil, reasonPayloadNotClaimSet
+		}
+		return in.jsonJWS.claims, ""
 	}
 	if in.sdjwt != nil {
 		if !in.sdjwt.disclosuresValid {
@@ -282,6 +410,13 @@ func (l *tokenLayer) signatureFailure() *verdict {
 	for ; l != nil; l = l.nested {
 		if l.sig != nil && !l.sig.valid {
 			return l.sig
+		}
+		if l.jsonJWS != nil {
+			for i := range l.jsonJWS.signatures {
+				if s := l.jsonJWS.signatures[i].sig; s != nil && !s.valid {
+					return s
+				}
+			}
 		}
 		if l.sdjwt != nil && l.sdjwt.kb != nil && l.sdjwt.kb.sig != nil && !l.sdjwt.kb.sig.valid {
 			return l.sdjwt.kb.sig
@@ -314,7 +449,7 @@ func (l *tokenLayer) sdjwtBindingFailure() string {
 // issuer-signed JWS).
 func (l *tokenLayer) hasJWS() bool {
 	for ; l != nil; l = l.nested {
-		if l.jws != nil || l.sdjwt != nil {
+		if l.jws != nil || l.sdjwt != nil || l.jsonJWS != nil {
 			return true
 		}
 	}

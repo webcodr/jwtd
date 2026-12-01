@@ -15,7 +15,7 @@ import (
 type jwtJSON struct {
 	Header         map[string]any `json:"header"`
 	Certificates   []certJSON     `json:"certificates,omitempty"`
-	Payload        map[string]any `json:"payload"`
+	Payload        any            `json:"payload"`
 	Signature      string         `json:"signature"`
 	SignatureValid *bool          `json:"signatureValid,omitempty"`
 	ClaimsValid    *bool          `json:"claimsValid,omitempty"`
@@ -38,12 +38,17 @@ type jwtJSON struct {
 // compact string alongside it for consumers written before Nested existed.
 // ClaimsValid is set on the top-level object only.
 type jweJSON struct {
-	ProtectedHeader  map[string]any `json:"protectedHeader"`
-	Certificates     []certJSON     `json:"certificates,omitempty"`
-	Encrypted        *jweEncrypted  `json:"encrypted,omitempty"`
-	DecryptedPayload *any           `json:"decryptedPayload,omitempty"`
-	Nested           any            `json:"nested,omitempty"`
-	ClaimsValid      *bool          `json:"claimsValid,omitempty"`
+	Serialization      string                `json:"serialization,omitempty"`
+	ProtectedHeader    map[string]any        `json:"protectedHeader"`
+	UnprotectedHeader  map[string]any        `json:"unprotectedHeader,omitempty"`
+	AAD                string                `json:"aad,omitempty"`
+	Recipients         []jweJSONRecipientOut `json:"recipients,omitempty"`
+	DecryptedRecipient *int                  `json:"decryptedRecipient,omitempty"`
+	Certificates       []certJSON            `json:"certificates,omitempty"`
+	Encrypted          *jweEncrypted         `json:"encrypted,omitempty"`
+	DecryptedPayload   *any                  `json:"decryptedPayload,omitempty"`
+	Nested             any                   `json:"nested,omitempty"`
+	ClaimsValid        *bool                 `json:"claimsValid,omitempty"`
 }
 
 type jweEncrypted struct {
@@ -87,6 +92,8 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 		}
 		switch out := top.(type) {
 		case *jwtJSON:
+			out.ClaimsValid = &valid
+		case *jwsJSONOut:
 			out.ClaimsValid = &valid
 		case *sdjwtJSON:
 			out.ClaimsValid = &valid
@@ -171,16 +178,25 @@ func thumbprintMatch(c *thumbprintCheck) *bool {
 }
 
 // layerJSON encodes one layer and, recursively, the token it decrypted to. It
-// returns a *jwtJSON, *sdjwtJSON, or *jweJSON.
+// returns a *jwtJSON, *jwsJSONOut, *sdjwtJSON, or *jweJSON.
 func layerJSON(l *tokenLayer) any {
+	if l.jsonJWS != nil {
+		return buildJSONJWSOut(l)
+	}
 	if l.sdjwt != nil {
 		return buildSDJWTJSON(l)
 	}
 	if p := l.jws; p != nil {
+		var payload any
+		if p.claims != nil {
+			payload = map[string]any(p.claims)
+		} else {
+			payload = string(p.rawPayload)
+		}
 		out := &jwtJSON{
 			Header:       p.header,
 			Certificates: certificatesJSON(p.header),
-			Payload:      map[string]any(p.claims),
+			Payload:      payload,
 			Signature:    p.parts[2],
 		}
 		if l.sig != nil {
@@ -191,8 +207,22 @@ func layerJSON(l *tokenLayer) any {
 	}
 
 	out := &jweJSON{ProtectedHeader: l.header, Certificates: certificatesJSON(l.header)}
+	if l.jweJSON != nil {
+		out.Serialization = l.jweJSON.serialization
+		out.UnprotectedHeader = l.jweJSON.unprotected
+		if l.jweJSON.aad != "" {
+			out.AAD = string(l.jweJSON.aadBytes)
+		}
+		out.Recipients = jsonJWERecipientsOut(l.jweJSON)
+		if l.decrypted && l.jweJSON.decryptedIdx >= 0 {
+			idx := l.jweJSON.decryptedIdx
+			out.DecryptedRecipient = &idx
+		}
+	}
 	if !l.decrypted {
-		if parts, ok := jweEncryptedParts(l.jweToken); ok {
+		if l.jweJSON != nil {
+			out.Encrypted = jsonJWEParts(l.jweJSON)
+		} else if parts, ok := jweEncryptedParts(l.jweToken); ok {
 			out.Encrypted = &jweEncrypted{
 				EncryptedKeyBytes: base64URLLen(parts[1]),
 				IVBytes:           base64URLLen(parts[2]),

@@ -103,7 +103,7 @@ func tokenLayerType(l *tokenLayer) string {
 	if l.sdjwt != nil {
 		return "sd-jwt"
 	}
-	if l.jws != nil {
+	if l.jws != nil || l.jsonJWS != nil {
 		return "jwt"
 	}
 	return "jwe"
@@ -115,6 +115,15 @@ func tokenLayerHeader(l *tokenLayer) map[string]any {
 	}
 	if l.jws != nil {
 		return l.jws.header
+	}
+	if l.jsonJWS != nil {
+		if len(l.jsonJWS.signatures) > 0 {
+			return l.jsonJWS.signatures[0].header
+		}
+		return map[string]any{}
+	}
+	if l.jweJSON != nil && len(l.header) == 0 {
+		return jweRecipientHeader(l.header, l.jweJSON, 0)
 	}
 	return l.header
 }
@@ -199,26 +208,51 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 		}
 	}
 
-	if a.jws != nil {
-		header, headerEqual := diffMaps(a.jws.header, b.jws.header, false)
-		payload, payloadEqual := diffMaps(map[string]any(a.jws.claims), map[string]any(b.jws.claims), true)
-		sigEqual := a.jws.parts[2] == b.jws.parts[2]
+	if a.jws != nil || a.jsonJWS != nil {
+		hdrA, hdrB := tokenLayerHeader(a), tokenLayerHeader(b)
+		header, headerEqual := diffMaps(hdrA, hdrB, false)
+
+		sigA, sigB := layerSigString(a), layerSigString(b)
+		sigEqual := sigA == sigB
+		sigDiff := &signatureDiff{
+			equal:    sigEqual,
+			sigA:     sigA,
+			sigB:     sigB,
+			verdictA: a.innermostVerdict(),
+			verdictB: b.innermostVerdict(),
+		}
+
+		claimsA, rawA := layerClaimsOrRaw(a)
+		claimsB, rawB := layerClaimsOrRaw(b)
+		if claimsA != nil && claimsB != nil {
+			payload, payloadEqual := diffMaps(claimsA, claimsB, true)
+			return &layerDiff{
+				equal:        headerEqual && payloadEqual && sigEqual,
+				tokenAType:   "jwt",
+				tokenBType:   "jwt",
+				headerLabel:  "Header",
+				header:       header,
+				headerEqual:  headerEqual,
+				payload:      payload,
+				payloadEqual: payloadEqual,
+				signature:    sigDiff,
+			}
+		}
+
+		pEqual := bytes.Equal(rawA, rawB)
 		return &layerDiff{
-			equal:        headerEqual && payloadEqual && sigEqual,
-			tokenAType:   "jwt",
-			tokenBType:   "jwt",
-			headerLabel:  "Header",
-			header:       header,
-			headerEqual:  headerEqual,
-			payload:      payload,
-			payloadEqual: payloadEqual,
-			signature: &signatureDiff{
-				equal:    sigEqual,
-				sigA:     a.jws.parts[2],
-				sigB:     b.jws.parts[2],
-				verdictA: a.sig,
-				verdictB: b.sig,
+			equal:       headerEqual && pEqual && sigEqual,
+			tokenAType:  "jwt",
+			tokenBType:  "jwt",
+			headerLabel: "Header",
+			header:      header,
+			headerEqual: headerEqual,
+			decryptedPayload: &plaintextDiff{
+				equal:  pEqual,
+				oldRaw: rawA,
+				newRaw: rawB,
 			},
+			signature: sigDiff,
 		}
 	}
 
@@ -234,11 +268,19 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 
 	if !a.decrypted && !b.decrypted {
 		rawEqual := a.jweToken == b.jweToken
+		partsA := jweEncryptedFromToken(a.jweToken)
+		if a.jweJSON != nil {
+			partsA = jsonJWEParts(a.jweJSON)
+		}
+		partsB := jweEncryptedFromToken(b.jweToken)
+		if b.jweJSON != nil {
+			partsB = jsonJWEParts(b.jweJSON)
+		}
 		d.encrypted = &encryptedDiff{
 			equal:   rawEqual,
 			bothRaw: true,
-			partsA:  jweEncryptedFromToken(a.jweToken),
-			partsB:  jweEncryptedFromToken(b.jweToken),
+			partsA:  partsA,
+			partsB:  partsB,
 			note:    "encrypted; pass --key to decrypt and compare payloads",
 		}
 		d.equal = headerEqual && rawEqual
@@ -662,6 +704,16 @@ func renderLayerDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, showAll b
 			if err := renderFieldDiffs(w, d.payload, 1, showAll); err != nil {
 				return err
 			}
+		} else if d.decryptedPayload != nil && (!d.decryptedPayload.equal || showAll) {
+			if err := sectionBreak(w, first); err != nil {
+				return err
+			}
+			if err := labelStyle.fprintln(w, "Payload"); err != nil {
+				return err
+			}
+			if err := renderPlaintextDiff(w, d.decryptedPayload, showAll); err != nil {
+				return err
+			}
 		}
 
 		sig := d.signature
@@ -766,11 +818,50 @@ func (l *tokenLayer) hasVerdict() bool {
 	return false
 }
 
+func layerSigString(l *tokenLayer) string {
+	if l.jws != nil {
+		return l.jws.parts[2]
+	}
+	if l.jsonJWS != nil && len(l.jsonJWS.signatures) > 0 {
+		sigs := make([]string, len(l.jsonJWS.signatures))
+		for i, s := range l.jsonJWS.signatures {
+			sigs[i] = s.sigB64
+		}
+		return strings.Join(sigs, ",")
+	}
+	return ""
+}
+
+func layerClaimsOrRaw(l *tokenLayer) (map[string]any, []byte) {
+	if l.jws != nil {
+		if l.jws.claims != nil {
+			return map[string]any(l.jws.claims), nil
+		}
+		return nil, l.jws.rawPayload
+	}
+	if l.jsonJWS != nil {
+		if l.jsonJWS.claims != nil {
+			return map[string]any(l.jsonJWS.claims), nil
+		}
+		return nil, l.jsonJWS.rawPayload
+	}
+	return nil, nil
+}
+
 func (l *tokenLayer) innermostVerdict() *verdict {
 	var found *verdict
 	for ; l != nil; l = l.nested {
 		if l.sig != nil {
 			found = l.sig
+		} else if l.jsonJWS != nil {
+			for i := range l.jsonJWS.signatures {
+				if s := l.jsonJWS.signatures[i].sig; s != nil {
+					found = s
+					if !s.valid {
+						break
+					}
+				}
+			}
 		}
 	}
 	return found

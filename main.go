@@ -188,6 +188,47 @@ func run(cmd *cobra.Command, args []string) error {
 		w = io.Discard
 	}
 
+	if isJSONSerialization(token) {
+		jws, jwe, jweHeader, jweMeta, err := parseJSONSerialization(token)
+		if err != nil {
+			return err
+		}
+		if jws != nil {
+			if err := checkExpectedAlgForJWSJSON(jws, expectedAlg); err != nil {
+				return err
+			}
+			l, err := openJSONJWS(jws, keys, false)
+			if err != nil {
+				return err
+			}
+			if sel.active() {
+				return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
+			}
+			if jsonOut {
+				return decodeLayerJSON(w, l, checks)
+			}
+			return decodeLayerHuman(w, l, checks)
+		}
+		if err := checkExpectedAlgForJWEJSON(jweHeader, jweMeta, expectedAlg); err != nil {
+			return err
+		}
+		l, err := openJSONJWE(token, jwe, jweHeader, jweMeta, keys, false)
+		if err != nil {
+			return err
+		}
+		if err := checkVerifyKeyUsed(cmd.ErrOrStderr(), l, keys, verifyFromFlag); err != nil {
+			return err
+		}
+		printVerificationNotes(cmd.ErrOrStderr(), l, keys)
+		if sel.active() {
+			return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
+		}
+		if jsonOut {
+			return decodeLayerJSON(w, l, checks)
+		}
+		return decodeLayerHuman(w, l, checks)
+	}
+
 	if isSDJWT(token) {
 		sd, err := parseSDJWT(token)
 		if err != nil {
@@ -237,7 +278,11 @@ func run(cmd *cobra.Command, args []string) error {
 
 	p, err := parseUnverifiedJWT(token)
 	if err != nil {
-		return err
+		if rawP, ok := parseRawCompactJWS(token); ok {
+			p, err = rawP, nil
+		} else {
+			return err
+		}
 	}
 	if err := checkExpectedAlg(p.method.Alg(), expectedAlg); err != nil {
 		return err
@@ -658,6 +703,13 @@ func sanitizeToken(s string) string {
 		}
 	}
 
+	if strings.HasPrefix(s, "{") {
+		// JSON Serialization (RFC 7515/7516 §7.2) may contain meaningful spaces
+		// inside JSON string values (e.g. unprotected header parameters), so
+		// preserve internal whitespace.
+		return strings.TrimSpace(s)
+	}
+
 	return strings.Join(strings.Fields(s), "")
 }
 
@@ -698,11 +750,12 @@ func readInteractive() (token string, err error) {
 // decode, signature, and claim steps so a single run parses the token once
 // rather than once per step.
 type parsedJWT struct {
-	header    map[string]any
-	parts     []string
-	claims    jwt.MapClaims
-	method    jwt.SigningMethod
-	signature []byte
+	header     map[string]any
+	parts      []string
+	claims     jwt.MapClaims
+	rawPayload []byte // non-nil for compact JWS carrying a raw non-JSON payload (claims is nil)
+	method     jwt.SigningMethod
+	signature  []byte
 }
 
 // parseUnverifiedJWT decodes a compact JWT without checking its signature.
@@ -794,6 +847,14 @@ func splitCompactJWT(tokenStr string) ([]string, bool) {
 // signature, so there is no separate hard error: the one hard failure, an
 // unusable key argument, was decided by the caller that loaded it.
 func verifyLoadedKeySignature(p *parsedJWT, key any) (valid bool, reason error) {
+	signingInput := p.parts[0] + "." + p.parts[1]
+	return verifySigningInput(p.method.Alg(), p.method, signingInput, p.signature, key)
+}
+
+// verifySigningInput enforces the key-type algorithm allowlist and verifies a
+// JWS signing input against an already-loaded key. Shared by compact JWS,
+// SD-JWT, and JWS JSON Serialization so the allowlist lives in one place.
+func verifySigningInput(alg string, method jwt.SigningMethod, signingInput string, sig []byte, key any) (valid bool, reason error) {
 	// Extract the public key from private keys for verification.
 	key = publicKeyForVerification(key)
 
@@ -807,7 +868,6 @@ func verifyLoadedKeySignature(p *parsedJWT, key any) (valid bool, reason error) 
 	// A key type with no JWS algorithms at all (an X25519 key, which is a
 	// valid JWE key but can sign nothing) is rejected here as well, rather
 	// than relying on every Verify implementation to refuse the Go type.
-	alg := p.method.Alg()
 	methods := validMethodsForKey(key)
 	if len(methods) == 0 {
 		return false, fmt.Errorf("%w: key type %T cannot verify a JWS", jwt.ErrTokenSignatureInvalid, key)
@@ -818,8 +878,7 @@ func verifyLoadedKeySignature(p *parsedJWT, key any) (valid bool, reason error) 
 
 	// Only the signature is checked here: the claims are never consulted, so
 	// the verdict reflects the cryptography alone and not token expiry.
-	signingInput := p.parts[0] + "." + p.parts[1]
-	if verr := p.method.Verify(signingInput, p.signature, key); verr != nil {
+	if verr := method.Verify(signingInput, sig, key); verr != nil {
 		return false, fmt.Errorf("%w: %w", jwt.ErrTokenSignatureInvalid, verr)
 	}
 	return true, nil

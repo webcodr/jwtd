@@ -22,7 +22,7 @@ them by number.
 | 10 | Token diffing | Implemented (unreleased) |
 | 11 | SD-JWT (RFC 9901) | Implemented (unreleased) |
 | 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
-| 13 | JWS / JWE JSON Serialization | Open |
+| 13 | JWS / JWE JSON Serialization | Implemented (unreleased) |
 | 14 | Batch / stream and looping interactive mode | Open |
 | 15 | Security lint / audit mode | Open (product decision) |
 | 16 | Token creation and re-signing | Open (product decision) |
@@ -190,17 +190,24 @@ against the leaf. Under `--json` the chain appears as `certificates`.
 - **Display only.** The chain is never used to verify the token, never
   validated, and `x5u` is never fetched.
 
+### 13. JWS / JWE JSON Serialization (RFC 7515 / RFC 7516)
+
+Implemented, unreleased — `jsonser.go` (`parseJSONSerialization`, `parseJSONJWS`, `parseJSONJWE`, `decryptJSONJWE`, `parseRawCompactJWS`), `layers.go` (`openJSONJWS`, `openJSONJWE`), `main.go` (`sanitizeToken`, `verifySigningInput`)
+
+Supports Flattened and General JSON Serialization for both JWS (including
+multi-signature envelopes with per-signature verification) and JWE (including
+multi-recipient envelopes decrypted via `DecryptMulti`, shared unprotected
+headers, and AAD), as well as raw non-JSON JWS payloads permitted by RFC 7515.
+
+- Enforces disjoint header parameter names across protected and unprotected
+  headers, preserves whitespace inside JSON string values during input
+  sanitization, and reuses the `validMethodsForKey` algorithm allowlist.
+- Preserves existing strict compact-JWT rejections for `typ: "JWT"`,
+  malformed/trailing `{...}` JSON objects, and literal `null`/array payloads.
+
 ---
 
 ## Deeper token inspection & modern standards (medium–larger effort)
-
-### 13. JWS / JWE JSON Serialization (RFC 7515 / RFC 7516)
-
-`main.go`, `jwe.go`
-
-Support Flattened and General JSON Serialization in addition to compact
-dot-separated tokens, as well as raw non-JSON JWS payloads permitted by
-RFC 7515.
 
 ### 14. Batch / stream and looping interactive mode
 

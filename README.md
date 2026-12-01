@@ -5,6 +5,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 ## Features
 
 - Decode any JWT and display its header, payload, and signature
+- Support RFC 7515 / RFC 7516 Flattened and General JSON Serialization for JWS (including multi-signature envelopes) and JWE (including multi-recipient envelopes and AAD), plus raw non-JSON JWS payloads
 - Decode RFC 9901 SD-JWTs (`<issuer-jwt>~<disclosure>~...~<kb-jwt>`), verify `_sd` / `...` digest bindings recursively, reconstruct selectively disclosed claims, and check attached Key Binding JWTs (`sd_hash`, `typ: kb+jwt`, and holder `cnf.jwk` signature once the issuer signature is verified)
 - Decode and decrypt JWE tokens with automatic format detection
 - JWS signature verification with `--key` flag
@@ -308,6 +309,19 @@ jwtd --key <(curl -fsSL "$(curl -fsSL https://issuer.example/.well-known/openid-
 The JWK Set entry matching the token's `kid` is used, as with a local file. `--verify-key` takes the same form for a signed-then-encrypted token, and `JWTD_KEY=<(curl ...)` works too. On Windows, download the set to a file first: `curl.exe -fsSL https://issuer.example/.well-known/jwks.json -o jwks.json`, then pass `--key jwks.json`.
 
 When a key argument is not an existing file, jwtd notes on stderr which reading it applied — literal secret or base64-decoded — so a value meant one way is never silently used another. Key files are the expected case and stay silent. The note goes to stderr, so piped stdout is unaffected.
+
+### JWS / JWE JSON Serialization & raw JWS payloads
+
+Flattened and General JSON Serialization (RFC 7515 §7.2 / RFC 7516 §7.2) are detected automatically alongside compact tokens:
+
+```sh
+jwtd --key jwks.json < general-jws.json
+jwtd --key recipient.pem --verify-key issuer.pem < multi-recipient-jwe.json
+```
+
+- **JWS JSON Serialization**: renders protected and unprotected headers (enforcing disjoint header parameter names), payloads (JSON objects with timestamp formatting, other JSON values, or raw non-JSON bytes), and every signature entry in General serialization. Each signature verifies independently against `--key`/`--verify-key` (exiting nonzero if any signature fails).
+- **JWE JSON Serialization**: renders protected headers, shared unprotected headers, AAD, per-recipient headers and encrypted key sizes, and decrypts multi-recipient envelopes by trying each recipient's `kid`/`alg` with `DecryptMulti`.
+- **Raw non-JSON JWS payloads**: compact JWS tokens carrying arbitrary non-JSON payloads (without `"typ": "JWT"`) decode, verify signatures, and extract via `--payload`, while failing closed on `--verify-claims` / `--claim`. Strict JWT validation still rejects malformed or trailing JSON objects and literal `null`/`[...]` payloads on compact JWTs.
 
 ### SD-JWT (Selective Disclosure JWT, RFC 9901)
 
