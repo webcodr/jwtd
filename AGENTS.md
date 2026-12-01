@@ -6,7 +6,7 @@ jwtd is a CLI tool written in Go that decodes and pretty-prints JSON Web Tokens 
 
 ## Architecture
 
-All functionality lives in package `main`, split across thirteen source files:
+All functionality lives in package `main`, split across fourteen source files:
 
 ### `main.go` - CLI, token input, and the JWT/JWS path
 
@@ -59,6 +59,12 @@ All functionality lives in package `main`, split across thirteen source files:
 - `printClaimsVerdict()` / `claimReason()` - `printClaimsVerdict` runs the core against already-parsed claims and renders `Claims: VALID`/`INVALID` with the reason, returning the `errInvalidClaims` sentinel on failure; it must be given the raw parse, not the display copy `formatTimestamps` rewrites. Production code always holds a `parsedJWT` here, so the token-parsing wrapper lives in `helpers_test.go` (`verifyClaims`) alongside `verifySignature`. `claimReason` flattens the validator's newline-joined multi-error onto one `; `-separated line so the dim reason and wrapped error stay readable
 
 **Claim validation is display-and-exit-code only, and deliberately separate from signature verification.** It performs no cryptography and runs whether or not a key is given, so `--verify-claims` on an unverified token still reports expiry — the two verdicts (`Signature:` and `Claims:`) are shown independently and either failing exits nonzero. This keeps the pre-existing invariant that a bare decode never fails on expiry intact: nothing validates claims unless a claim flag is passed.
+
+### `stream.go` - Batch / stream and looping interactive mode
+
+- `processToken()` / `renderOpenedLayer()` / `decodeOptions` - Shared single-token decode, verify, and render dispatch used by both single-token `run()` and `--stream`, so key, algorithm, claim, extraction, and output rules live in one place
+- `runStream()` / `readBoundedLine()` / `errStreamFailed` - Reads newline-delimited tokens from piped stdin when `--stream` is set (keeping default stdin safe for wrapped multi-line tokens and pretty-printed JSON Serialization). Each line is bounded by `maxStdinTokenBytes` (16 MiB) via `readBoundedLine` (no 64 KiB `bufio.Scanner` ceiling and no unbounded OOM). Blank lines are skipped, each token is buffered so failed/withheld tokens never leave dangling `---` human separators, `--json` emits compact NDJSON via `decodeLayerNDJSON`, hard per-line errors report `Error (line N): ...` on stderr while continuing through the stream, and EOF returns `errStreamFailed` (silenced by `printExecutionError`) if any token failed or `errNoToken` if no tokens were seen
+- `runInteractiveLoop()` / `runInteractiveLines()` - Looping readline session when `--stream` is invoked on a TTY, decoding tokens until an empty line, `exit`/`quit`, `io.EOF` (Ctrl+D), or `readline.ErrInterrupt` (Ctrl+C), continuing past individual decode/verification errors
 
 ### `jsonser.go` - JWS / JWE JSON Serialization and raw non-JSON JWS payloads
 

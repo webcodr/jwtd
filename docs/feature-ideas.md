@@ -23,7 +23,7 @@ them by number.
 | 11 | SD-JWT (RFC 9901) | Implemented (unreleased) |
 | 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
 | 13 | JWS / JWE JSON Serialization | Implemented (unreleased) |
-| 14 | Batch / stream and looping interactive mode | Open |
+| 14 | Batch / stream and looping interactive mode | Implemented (unreleased) |
 | 15 | Security lint / audit mode | Open (product decision) |
 | 16 | Token creation and re-signing | Open (product decision) |
 
@@ -205,17 +205,19 @@ headers, and AAD), as well as raw non-JSON JWS payloads permitted by RFC 7515.
 - Preserves existing strict compact-JWT rejections for `typ: "JWT"`,
   malformed/trailing `{...}` JSON objects, and literal `null`/array payloads.
 
----
-
-## Deeper token inspection & modern standards (medium–larger effort)
-
 ### 14. Batch / stream and looping interactive mode
 
-`main.go` (`readToken`, `readInteractive`)
+Implemented, unreleased — `stream.go` (`runStream`, `readBoundedLine`, `runInteractiveLoop`, `processToken`), `main.go` (`--stream`), `jsonout.go` (`decodeLayerNDJSON`)
 
-Accept multiple newline-delimited tokens over stdin (e.g. scanning log streams,
-optionally emitting NDJSON with `--json`) and/or allow interactive mode to
-decode multiple tokens in a session instead of exiting after one.
+- **`--stream` over piped stdin**: reads newline-delimited tokens (skipping
+  blank lines, stripping `Authorization: Bearer ` and quotes per line, bounded
+  by `maxStdinTokenBytes` per line), separates human output with `---`, emits
+  compact NDJSON under `--json`, continues past individual failures (reporting
+  line numbers on stderr and withholding stdout on failed extractions), and
+  exits nonzero at EOF if any token failed. Keeps default stdin unchanged for
+  wrapped multi-line tokens and pretty-printed JSON Serialization.
+- **`--stream` on an interactive TTY**: loops with readline until an empty
+  line, `exit`/`quit`, Ctrl+D, or Ctrl+C, keeping bare `jwtd` single-shot.
 
 ---
 

@@ -28,6 +28,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 - Embedded `x5c` certificate chains shown as subject, issuer, validity, key, SANs, and SHA-256 thumbprint, with `x5t#S256`/`x5t` checked against the leaf (display only, never used to verify)
 - Automatic conversion of `iat`, `exp`, `nbf`, `auth_time`, and `updated_at` timestamps to human-readable RFC3339 dates (UTC by default, or `--local`/`--tz`), with `exp`/`nbf` annotated with the time remaining or elapsed (`expires in 14m`, `expired 2h ago`, `not yet valid, in 5m`)
 - Accepts tokens as arguments, from stdin pipes, or via an interactive prompt, stripping optional `Authorization: Bearer ` prefixes and surrounding quotes
+- Batch/stream mode (`--stream`) to decode newline-delimited tokens over stdin (emitting NDJSON with `--json`) or decode multiple tokens in a looping interactive session
 - Colors auto-disable when output is not a TTY, or are controlled explicitly with `--color`
 - Shell completions (bash, zsh, fish) shipped in the Homebrew formula and the `.deb`/`.rpm` packages
 
@@ -400,6 +401,22 @@ echo "$OLD_TOKEN" | jwtd diff - "$NEW_TOKEN"               # read one token from
 Header and payload objects are compared recursively, showing only added (`+`), removed (`-`), and changed (`~`) fields by default (`--all`/`-a` includes unchanged fields). Timestamp claims (`iat`, `exp`, `nbf`, `auth_time`, `updated_at`) render in UTC by default (or `--local`/`--tz`) with human-readable signed deltas such as `(+1h)` or `(-15m)`; `--json` keeps raw numeric values alongside `deltaSeconds`.
 
 `--key` and `--verify-key` (and `JWTD_KEY`/`JWTD_VERIFY_KEY`) apply to both tokens, so JWK Sets verify tokens across `kid` rotations and encrypted/nested tokens are decrypted before diffing. Undecrypted JWEs with distinct ciphertexts are always reported as different rather than assumed equal. Like `git diff`, `jwtd diff` exits `0` on a valid diff unless `--exit-code` is passed (exiting `1` when tokens differ) or a signature check fails (exiting `1`).
+
+### Batch / stream and looping interactive mode
+
+Pass `--stream` to process multiple newline-delimited tokens from stdin (for example from logs or scripts), or to run a looping interactive session on a TTY:
+
+```sh
+cat tokens.txt | jwtd --stream
+cat tokens.txt | jwtd --stream --json | jq -c '.payload.sub'            # NDJSON (one compact JSON object per line)
+cat tokens.txt | jwtd --stream --key pub.pem --claim sub                # extract one claim per valid token
+cat tokens.txt | jwtd --stream -q --key pub.pem --verify-claims         # check every token silently via exit status
+jwtd --stream                                                           # looping interactive TTY prompt
+```
+
+In piped `--stream` mode, blank lines are skipped, optional `Authorization: Bearer ` prefixes and surrounding quotes are stripped per line, and each line is bounded by the same 16 MiB limit as single-token stdin. Human output separates decoded tokens with `---`; `--json` emits compact NDJSON. Processing continues past malformed lines or failed signature/claim checks (reporting line-numbered errors on stderr and withholding stdout on failed `--claim`/`--payload` extractions), and exits nonzero at EOF if any token failed. Without `--stream`, piped stdin keeps supporting wrapped multi-line tokens and pretty-printed JSON Serialization.
+
+On an interactive TTY, `jwtd --stream` prompts in a loop until you submit an empty line, `exit`, `quit`, Ctrl+D, or Ctrl+C.
 
 ### Color
 

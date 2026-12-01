@@ -72,6 +72,7 @@ func newRootCommand() *cobra.Command {
 	rootCmd.Flags().Bool("header", false, "print only the token header (the protected header for a JWE)")
 	rootCmd.Flags().Bool("payload", false, "print only the payload (for a JWE, the innermost one: a nested token's claims or the decrypted plaintext)")
 	rootCmd.Flags().String("claim", "", "print only the value of this top-level claim; strings are printed bare (nothing is printed if a requested check fails)")
+	rootCmd.Flags().Bool("stream", false, "read newline-delimited tokens from stdin (emitting NDJSON with --json), or loop interactively when stdin is a TTY")
 	rootCmd.MarkFlagsMutuallyExclusive("header", "payload", "claim")
 	rootCmd.AddCommand(newDiffCommand())
 	return rootCmd
@@ -101,7 +102,7 @@ func newDiffCommand() *cobra.Command {
 }
 
 func printExecutionError(w io.Writer, err error) error {
-	if errors.Is(err, errInvalidSignature) || errors.Is(err, errInvalidClaims) || errors.Is(err, errInvalidSDJWT) || errors.Is(err, errTokensDiffer) {
+	if isSilentVerdictError(err) {
 		return nil
 	}
 	_, writeErr := fmt.Fprintf(w, "Error: %v\n", err)
@@ -116,6 +117,10 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	quiet, _ := cmd.Flags().GetBool("quiet")
+	stream, _ := cmd.Flags().GetBool("stream")
+	if stream && len(args) > 0 {
+		return errors.New("--stream reads tokens from stdin and does not accept a token argument")
+	}
 	verifyClaimsFlag, _ := cmd.Flags().GetBool("verify-claims")
 	aud, _ := cmd.Flags().GetString("aud")
 	iss, _ := cmd.Flags().GetString("iss")
@@ -165,15 +170,6 @@ func run(cmd *cobra.Command, args []string) error {
 		defer func() { timeNow = prevNow }()
 	}
 
-	token, err := readToken(args)
-	if err != nil {
-		return err
-	}
-
-	decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
-	verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
-	keys := tokenKeys{decrypt: decryptKey, verify: verifyKey}
-
 	checks := claimChecks{
 		verify:     verifyClaimsFlag,
 		audience:   aud,
@@ -188,116 +184,40 @@ func run(cmd *cobra.Command, args []string) error {
 		w = io.Discard
 	}
 
-	if isJSONSerialization(token) {
-		jws, jwe, jweHeader, jweMeta, err := parseJSONSerialization(token)
-		if err != nil {
-			return err
+	if stream {
+		decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
+		verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
+		opts := decodeOptions{
+			keys:           tokenKeys{decrypt: decryptKey, verify: verifyKey},
+			verifyFromFlag: verifyFromFlag,
+			checks:         checks,
+			expectedAlg:    expectedAlg,
+			sel:            sel,
+			jsonOut:        jsonOut,
 		}
-		if jws != nil {
-			if err := checkExpectedAlgForJWSJSON(jws, expectedAlg); err != nil {
-				return err
-			}
-			l, err := openJSONJWS(jws, keys, false)
-			if err != nil {
-				return err
-			}
-			if sel.active() {
-				return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
-			}
-			if jsonOut {
-				return decodeLayerJSON(w, l, checks)
-			}
-			return decodeLayerHuman(w, l, checks)
+		stat, err := os.Stdin.Stat()
+		if err == nil && stat != nil && (stat.Mode()&os.ModeCharDevice) == 0 {
+			return runStream(os.Stdin, w, cmd.ErrOrStderr(), opts)
 		}
-		if err := checkExpectedAlgForJWEJSON(jweHeader, jweMeta, expectedAlg); err != nil {
-			return err
-		}
-		l, err := openJSONJWE(token, jwe, jweHeader, jweMeta, keys, false)
-		if err != nil {
-			return err
-		}
-		if err := checkVerifyKeyUsed(cmd.ErrOrStderr(), l, keys, verifyFromFlag); err != nil {
-			return err
-		}
-		printVerificationNotes(cmd.ErrOrStderr(), l, keys)
-		if sel.active() {
-			return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
-		}
-		if jsonOut {
-			return decodeLayerJSON(w, l, checks)
-		}
-		return decodeLayerHuman(w, l, checks)
+		return runInteractiveLoop(w, cmd.ErrOrStderr(), opts)
 	}
 
-	if isSDJWT(token) {
-		sd, err := parseSDJWT(token)
-		if err != nil {
-			return err
-		}
-		if err := checkExpectedAlg(sd.issuer.method.Alg(), expectedAlg); err != nil {
-			return err
-		}
-		l, err := openSDJWT(sd, keys, false)
-		if err != nil {
-			return err
-		}
-		if sel.active() {
-			return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
-		}
-		if jsonOut {
-			return decodeLayerJSON(w, l, checks)
-		}
-		return decodeLayerHuman(w, l, checks)
-	}
-
-	if isJWE(token) {
-		jwe, header, err := parseJWE(token)
-		if err != nil {
-			return err
-		}
-		alg, _ := header["alg"].(string)
-		if err := checkExpectedAlg(alg, expectedAlg); err != nil {
-			return err
-		}
-		l, err := openJWE(token, jwe, header, keys, false)
-		if err != nil {
-			return err
-		}
-		if err := checkVerifyKeyUsed(cmd.ErrOrStderr(), l, keys, verifyFromFlag); err != nil {
-			return err
-		}
-		printVerificationNotes(cmd.ErrOrStderr(), l, keys)
-		if sel.active() {
-			return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
-		}
-		if jsonOut {
-			return decodeLayerJSON(w, l, checks)
-		}
-		return decodeLayerHuman(w, l, checks)
-	}
-
-	p, err := parseUnverifiedJWT(token)
-	if err != nil {
-		if rawP, ok := parseRawCompactJWS(token); ok {
-			p, err = rawP, nil
-		} else {
-			return err
-		}
-	}
-	if err := checkExpectedAlg(p.method.Alg(), expectedAlg); err != nil {
-		return err
-	}
-	l, err := openJWT(p, keys, false)
+	token, err := readToken(args)
 	if err != nil {
 		return err
 	}
-	if sel.active() {
-		return extractLayer(w, cmd.ErrOrStderr(), l, checks, sel, jsonOut)
+
+	decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
+	verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
+	opts := decodeOptions{
+		keys:           tokenKeys{decrypt: decryptKey, verify: verifyKey},
+		verifyFromFlag: verifyFromFlag,
+		checks:         checks,
+		expectedAlg:    expectedAlg,
+		sel:            sel,
+		jsonOut:        jsonOut,
 	}
-	if jsonOut {
-		return decodeLayerJSON(w, l, checks)
-	}
-	return decodeLayerHuman(w, l, checks)
+	return processToken(w, cmd.ErrOrStderr(), token, opts)
 }
 
 func runDiff(cmd *cobra.Command, args []string) error {
