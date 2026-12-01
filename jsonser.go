@@ -260,6 +260,15 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 	return s, nil
 }
 
+// optionalMap returns a pointer to m, or nil when m is absent (nil), so an
+// empty-but-present map survives omitempty.
+func optionalMap(m map[string]any) *map[string]any {
+	if m == nil {
+		return nil
+	}
+	return &m
+}
+
 // isBase64URLText reports whether s is unpadded base64url text. go-jose decodes
 // the JWE parts with a decoder that skips CR and LF, so without this check
 // they could carry line breaks into everything that handles the raw text.
@@ -626,7 +635,9 @@ func parseRawCompactJWS(tokenStr string) (*parsedJWT, bool) {
 	if err := decodeJSON(headerData, &header); err != nil || header == nil {
 		return nil, false
 	}
-	if typ, ok := header["typ"].(string); ok && strings.EqualFold(typ, "jwt") {
+	// A token that declares itself a JWT ("JWT", or its media type
+	// "application/jwt", RFC 7519 §5.1) is held to the JWT rules.
+	if typ, ok := header["typ"].(string); ok && (strings.EqualFold(typ, "jwt") || strings.EqualFold(typ, "application/jwt")) {
 		return nil, false
 	}
 	// parseUnverifiedJWT, which runs first, reports why.
@@ -808,6 +819,10 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 		if _, err := fmt.Fprintln(w); err != nil {
 			return err
 		}
+		// x5c may sit in any part of the JOSE header, not only the protected one.
+		if err := printCertificates(w, summarizeX5C(meta.unprotected)); err != nil {
+			return err
+		}
 	}
 	if meta.aad != "" {
 		if err := labelStyle.fprintln(w, "AAD"); err != nil {
@@ -840,6 +855,9 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 					return fmt.Errorf("formatting recipient header: %w", err)
 				}
 				if err := writeFormattedJSON(w, pretty); err != nil {
+					return err
+				}
+				if err := printCertificates(w, summarizeX5C(r.header)); err != nil {
 					return err
 				}
 			}
@@ -878,11 +896,13 @@ func renderJSONJWEHeadersAndMeta(w io.Writer, f *jsonFormatter, l *tokenLayer) e
 // --- JSON Renderers ----------------------------------------------------------
 
 type jwsJSONSigOut struct {
-	ProtectedHeader map[string]any `json:"protectedHeader,omitempty"`
-	Header          map[string]any `json:"header,omitempty"`
-	Certificates    []certJSON     `json:"certificates,omitempty"`
-	Signature       string         `json:"signature"`
-	SignatureValid  *bool          `json:"signatureValid,omitempty"`
+	// A pointer so an explicitly empty protected header ("e30", {}) is kept,
+	// separate from an absent one.
+	ProtectedHeader *map[string]any `json:"protectedHeader,omitempty"`
+	Header          map[string]any  `json:"header,omitempty"`
+	Certificates    []certJSON      `json:"certificates,omitempty"`
+	Signature       string          `json:"signature"`
+	SignatureValid  *bool           `json:"signatureValid,omitempty"`
 	// SignatureSkipped says why a key was given but this entry not checked.
 	SignatureSkipped string `json:"signatureSkipped,omitempty"`
 }
@@ -897,6 +917,7 @@ type jwsJSONOut struct {
 type jweJSONRecipientOut struct {
 	Header            map[string]any `json:"header,omitempty"`
 	EncryptedKeyBytes int            `json:"encryptedKeyBytes"`
+	Certificates      []certJSON     `json:"certificates,omitempty"`
 }
 
 func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
@@ -914,7 +935,7 @@ func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 	sigs := make([]jwsJSONSigOut, 0, len(jws.signatures))
 	for _, s := range jws.signatures {
 		entry := jwsJSONSigOut{
-			ProtectedHeader:  s.protected,
+			ProtectedHeader:  optionalMap(s.protected),
 			Header:           s.unprotected,
 			Certificates:     certificatesJSON(s.header),
 			Signature:        s.sigB64,
@@ -934,9 +955,9 @@ func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 }
 
 func jsonJWEParts(meta *jweJSONSerialization) *jweEncrypted {
-	ekBytes := 0
+	var ekBytes *int
 	if len(meta.recipients) == 1 {
-		ekBytes = base64URLLen(meta.recipients[0].encryptedKey)
+		ekBytes = intPtr(base64URLLen(meta.recipients[0].encryptedKey))
 	}
 	return &jweEncrypted{
 		EncryptedKeyBytes: ekBytes,
@@ -952,6 +973,7 @@ func jsonJWERecipientsOut(meta *jweJSONSerialization) []jweJSONRecipientOut {
 		out = append(out, jweJSONRecipientOut{
 			Header:            r.header,
 			EncryptedKeyBytes: base64URLLen(r.encryptedKey),
+			Certificates:      certificatesJSON(r.header),
 		})
 	}
 	return out

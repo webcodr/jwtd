@@ -411,6 +411,7 @@ const (
 	reasonClaimsEncrypted    = "the JWE payload is encrypted; pass --key to decrypt it"
 	reasonNestedUndecrypted  = "a nested JWE could not be decrypted"
 	reasonPayloadNotClaimSet = "the decrypted payload is not a JSON claims set"
+	reasonJWSNotClaimSet     = "the JWS payload is not a JSON claims set"
 )
 
 // claimsTarget returns the innermost claims set: a JWS's claims, or a decrypted
@@ -420,13 +421,13 @@ func (l *tokenLayer) claimsTarget() (jwt.MapClaims, string) {
 	in := l.innermost()
 	if in.jws != nil {
 		if in.jws.claims == nil {
-			return nil, reasonPayloadNotClaimSet
+			return nil, reasonJWSNotClaimSet
 		}
 		return in.jws.claims, ""
 	}
 	if in.jsonJWS != nil {
 		if in.jsonJWS.claims == nil {
-			return nil, reasonPayloadNotClaimSet
+			return nil, reasonJWSNotClaimSet
 		}
 		return in.jsonJWS.claims, ""
 	}
