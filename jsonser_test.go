@@ -689,3 +689,96 @@ func TestSameKey(t *testing.T) {
 		}
 	}
 }
+
+// TestJSONSer_MultiSignaturePartialKey pins audit finding M1. One party's key
+// verifies that party's signature on a General JWS; entries the key does not
+// apply to are reported unchecked, not INVALID. A malformed kid anywhere is
+// still a hard error, and a key that applies to no entry still fails.
+func TestJSONSer_MultiSignaturePartialKey(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	ecKey := generateECKey(t)
+	mk := func(ecKID any) string {
+		return makeGeneralJWSJSON(t, []byte(`{"sub":"multi"}`), []struct {
+			protected   map[string]any
+			unprotected map[string]any
+			method      jwt.SigningMethod
+			key         any
+		}{
+			{protected: map[string]any{"alg": "RS256"}, unprotected: map[string]any{"kid": "rsa-1"}, method: jwt.SigningMethodRS256, key: rsaKey},
+			{protected: map[string]any{"alg": "ES256"}, unprotected: map[string]any{"kid": ecKID}, method: jwt.SigningMethodES256, key: ecKey},
+		})
+	}
+	tok := mk("ec-1")
+	rsaOnlySet := writeJWKSetFile(t, "rsa-only.json",
+		jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "rsa-1", Use: "sig", Algorithm: "RS256"})
+	rsaPEM := writeRSAPublicKeyFile(t, &rsaKey.PublicKey)
+
+	for name, key := range map[string]string{"JWK Set without the co-signer": rsaOnlySet, "single PEM key": rsaPEM} {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := runCLI(t, "--color=never", "--key", key, tok)
+			if err != nil {
+				t.Fatalf("err = %v, want success\n%s", err, out)
+			}
+			assertOutputContains(t, out, "Signature: VALID", "Signature: not checked")
+			if strings.Contains(out, "INVALID") {
+				t.Errorf("an entry the key does not apply to must not be INVALID:\n%s", out)
+			}
+
+			jsonOut, _, err := runCLI(t, "--json", "--key", key, tok)
+			if err != nil {
+				t.Fatalf("--json err = %v", err)
+			}
+			var m map[string]any
+			if err := decodeJSON([]byte(jsonOut), &m); err != nil {
+				t.Fatal(err)
+			}
+			sigs := m["signatures"].([]any)
+			s0, s1 := sigs[0].(map[string]any), sigs[1].(map[string]any)
+			if s0["signatureValid"] != true || s1["signatureValid"] != nil || s1["signatureSkipped"] == nil {
+				t.Errorf("signatures = %#v", sigs)
+			}
+		})
+	}
+
+	// A key that applies and does not verify is still INVALID.
+	wrongEC := generateECKey(t)
+	bothSet := writeJWKSetFile(t, "both.json",
+		jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "rsa-1", Use: "sig", Algorithm: "RS256"},
+		jose.JSONWebKey{Key: &wrongEC.PublicKey, KeyID: "ec-1", Use: "sig", Algorithm: "ES256"})
+	out, _, err := runCLI(t, "--color=never", "--key", bothSet, tok)
+	if !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("wrong co-signer key: err = %v, want errInvalidSignature\n%s", err, out)
+	}
+
+	// A key that applies to no entry fails as a whole.
+	otherSet := writeJWKSetFile(t, "other.json",
+		jose.JSONWebKey{Key: &wrongEC.PublicKey, KeyID: "nobody", Use: "sig", Algorithm: "ES256"})
+	if _, _, err := runCLI(t, "--key", otherSet, tok); err == nil || !strings.Contains(err.Error(), "signature verification") {
+		t.Fatalf("no applicable entry: err = %v, want a signature verification error", err)
+	}
+
+	// A non-string kid is a hard error even when another entry verifies.
+	if _, _, err := runCLI(t, "--key", rsaOnlySet, mk(123)); !errors.Is(err, errNonStringKID) {
+		t.Fatalf("non-string kid: err = %v, want errNonStringKID", err)
+	}
+}
+
+// TestJSONSer_JWEPartsMustBeStrictBase64URL pins that iv, ciphertext, tag, and
+// encrypted_key carry nothing but base64url text, as protected and aad already
+// had to: go-jose's decoder skips the CR and LF that would otherwise pass.
+func TestJSONSer_JWEPartsMustBeStrictBase64URL(t *testing.T) {
+	key := generateRSAKey(t)
+	tok := encryptMultiJWEJSON(t,
+		[]jose.Recipient{{Algorithm: jose.RSA_OAEP_256, Key: &key.PublicKey}}, []byte(`{"sub":"x"}`), nil)
+	for _, member := range []string{"iv", "ciphertext", "tag", "encrypted_key"} {
+		prefix := `"` + member + `":"`
+		if !strings.Contains(tok, prefix) {
+			t.Fatalf("fixture has no %s: %s", member, tok)
+		}
+		tampered := strings.Replace(tok, prefix, prefix+`\r\n`, 1)
+		_, _, err := runCLI(t, tampered)
+		if err == nil || !strings.Contains(err.Error(), member) {
+			t.Errorf("%s with CR/LF: err = %v, want a refusal naming it", member, err)
+		}
+	}
+}
