@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -692,4 +693,185 @@ func TestDiff_EncryptedPartSizesAndNestedMismatchesAndAllUnchanged(t *testing.T)
 		`- "`+longA+`"`,
 		`+ "`+longB+`"`,
 	)
+}
+
+// sdjwtWithKB builds an SD-JWT presentation (issuer JWT, one disclosure) and
+// a Key Binding JWT over it signed by kbSigner, which differs from the cnf key
+// when the test wants an invalid KB-JWT signature.
+func sdjwtWithKB(t *testing.T, nonce string, kbSigner bool) (issuerPub, prefix, withKB string) {
+	t.Helper()
+	issuerKey := generateRSAKey(t)
+	holderKey := generateECKey(t)
+	d := makeObjectDisclosure(t, "salt", "given_name", "Jane")
+	issuer := signJWTWithHeader(t, issuerKey, map[string]any{"alg": "RS256"}, jwt.MapClaims{
+		"_sd": []string{sdDigestWith("sha-256", d)},
+		"cnf": map[string]any{"jwk": jwkMapFromKey(t, &holderKey.PublicKey)},
+	})
+	prefix = issuer + "~" + d + "~"
+	signer := holderKey
+	if !kbSigner {
+		signer = generateECKey(t)
+	}
+	kb := signECJWTWithHeader(t, signer, map[string]any{"typ": "kb+jwt"}, jwt.MapClaims{
+		"iat": 1767225600, "aud": "https://verifier.example", "nonce": nonce,
+		"sd_hash": sdDigestWith("sha-256", prefix),
+	})
+	return writeRSAPublicKeyFile(t, &issuerKey.PublicKey), prefix, prefix + kb
+}
+
+func TestDiff_SDJWTInvalidBindingIsNeverEqual(t *testing.T) {
+	key := generateRSAKey(t)
+	pub := writeRSAPublicKeyFile(t, &key.PublicKey)
+	issuer := signJWT(t, key, jwt.MapClaims{"sub": "x"})
+	valid := issuer + "~"
+	tampered := issuer + "~bm90LWpzb24~" // a disclosure that is not JSON
+
+	out, _, err := runDiffCLI(t, "--color=never", "--exit-code", "--key", pub, valid, tampered)
+	if !errors.Is(err, errInvalidSDJWT) {
+		t.Fatalf("err = %v, want errInvalidSDJWT", err)
+	}
+	if strings.Contains(out, "No differences.") {
+		t.Errorf("an SD-JWT whose disclosures do not bind must not compare equal:\n%s", out)
+	}
+	assertOutputContains(t, out, "SD-JWT Binding", "Token B: INVALID", "disclosure [0]")
+	if strings.Contains(out, "Token A: INVALID") {
+		t.Errorf("token A binds and must not be reported invalid:\n%s", out)
+	}
+
+	jsonOut, _, err := runDiffCLI(t, "--json", "--key", pub, valid, tampered)
+	if !errors.Is(err, errInvalidSDJWT) {
+		t.Fatalf("--json err = %v, want errInvalidSDJWT", err)
+	}
+	m := decodeDiffJSONOut(t, jsonOut)
+	if m["equal"] != false {
+		t.Errorf("equal = %v, want false", m["equal"])
+	}
+	sd, _ := m["sdJwt"].(map[string]any)
+	if sd == nil || sd["equal"] != false || sd["tokenBProblem"] == nil || sd["tokenAProblem"] != nil {
+		t.Errorf("sdJwt = %#v, want a token B problem only", m["sdJwt"])
+	}
+}
+
+func TestDiff_SDJWTInvalidKeyBindingSignatureIsShown(t *testing.T) {
+	pub, _, tok := sdjwtWithKB(t, "n-1", false)
+	out, stderr, err := runDiffCLI(t, "--color=never", "--key", pub, tok, tok)
+	if !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("err = %v, want errInvalidSignature", err)
+	}
+	// The sentinel is silenced, so the failure has to be on stdout.
+	assertOutputContains(t, out, "No differences.", "Key Binding Signature", "Token A: INVALID", "Token B: INVALID")
+	if stderr != "" {
+		t.Errorf("unexpected stderr: %q", stderr)
+	}
+}
+
+func TestDiff_SDJWTKeyBindingDifferences(t *testing.T) {
+	_, prefix, tok := sdjwtWithKB(t, "n-1", true)
+	out, _, err := runDiffCLI(t, "--color=never", "--exit-code", prefix, tok)
+	if !errors.Is(err, errTokensDiffer) {
+		t.Fatalf("presence: err = %v, want errTokensDiffer", err)
+	}
+	assertOutputContains(t, out, "Key Binding JWT", "token A has no Key Binding JWT; token B has one")
+
+	// Same SD-JWT, two Key Binding JWTs that differ only in nonce.
+	kbJWT := tok[len(prefix):]
+	parts := strings.Split(kbJWT, ".")
+	payload, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	other := strings.Replace(string(payload), `"n-1"`, `"n-2"`, 1)
+	tok2 := prefix + parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(other)) + "." + parts[2]
+	out, _, err = runDiffCLI(t, "--color=never", "--exit-code", tok, tok2)
+	if !errors.Is(err, errTokensDiffer) {
+		t.Fatalf("nonce: err = %v, want errTokensDiffer", err)
+	}
+	assertOutputContains(t, out, "Key Binding JWT", "nonce", "n-1", "n-2")
+
+	jsonOut, _, _ := runDiffCLI(t, "--json", tok, tok2)
+	m := decodeDiffJSONOut(t, jsonOut)
+	sd, _ := m["sdJwt"].(map[string]any)
+	if kb, _ := sd["keyBinding"].(map[string]any); kb == nil || kb["equal"] != false {
+		t.Errorf("sdJwt.keyBinding = %#v, want an unequal Key Binding diff", sd["keyBinding"])
+	}
+}
+
+func TestDiff_JWTVersusRawJWSPayload(t *testing.T) {
+	jwtTok := makeJWT(`{"alg":"HS256"}`, `{"sub":"alice"}`, "c2ln")
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+	for _, raw := range []string{"", "hello"} {
+		rawTok := hdr + "." + base64.RawURLEncoding.EncodeToString([]byte(raw)) + ".c2ln"
+		out, _, err := runDiffCLI(t, "--color=never", "--exit-code", jwtTok, rawTok)
+		if !errors.Is(err, errTokensDiffer) {
+			t.Fatalf("raw %q: err = %v, want errTokensDiffer\n%s", raw, err, out)
+		}
+		assertOutputContains(t, out, "Payload", `- {"sub":"alice"}`, "+ "+raw)
+
+		jsonOut, _, _ := runDiffCLI(t, "--json", jwtTok, rawTok)
+		m := decodeDiffJSONOut(t, jsonOut)
+		if _, ok := m["decryptedPayload"]; ok {
+			t.Errorf("an unencrypted JWS must not report decryptedPayload: %s", jsonOut)
+		}
+		rp, _ := m["rawPayload"].(map[string]any)
+		if rp == nil || rp["equal"] != false || rp["old"] != `{"sub":"alice"}` || rp["new"] != raw {
+			t.Errorf("rawPayload = %#v", m["rawPayload"])
+		}
+	}
+}
+
+type jwsEntry = struct {
+	protected   map[string]any
+	unprotected map[string]any
+	method      jwt.SigningMethod
+	key         any
+}
+
+func TestDiff_MultiSignatureJWS(t *testing.T) {
+	k1, k2 := generateRSAKey(t), generateDistinctRSAKey(t)
+	payload := []byte(`{"sub":"multi"}`)
+	// RS256 is deterministic, so both tokens carry byte-identical signatures
+	// and differ only in an unsigned header.
+	mk := func(kid2 string) string {
+		return makeGeneralJWSJSON(t, payload, []jwsEntry{
+			{protected: map[string]any{"alg": "RS256"}, unprotected: map[string]any{"kid": "k1"}, method: jwt.SigningMethodRS256, key: k1},
+			{protected: map[string]any{"alg": "RS256"}, unprotected: map[string]any{"kid": kid2}, method: jwt.SigningMethodRS256, key: k2},
+		})
+	}
+	a, b := mk("k2"), mk("k2-rotated")
+	out, _, err := runDiffCLI(t, "--color=never", "--exit-code", a, b)
+	if !errors.Is(err, errTokensDiffer) {
+		t.Fatalf("unsigned header change: err = %v, want errTokensDiffer\n%s", err, out)
+	}
+	assertOutputContains(t, out, "signatures[1]", "k2-rotated")
+
+	// The second signature does not verify against the set's k2 entry: the
+	// failure that sets the exit code must be on screen.
+	wrong := generateRSAKey(t)
+	jwks := writeJWKSetFile(t, "jwks.json",
+		jose.JSONWebKey{Key: &k1.PublicKey, KeyID: "k1", Use: "sig", Algorithm: "RS256"},
+		jose.JSONWebKey{Key: &wrong.PublicKey, KeyID: "k2", Use: "sig", Algorithm: "RS256"},
+	)
+	out, _, err = runDiffCLI(t, "--color=never", "--key", jwks, a, a)
+	if !errors.Is(err, errInvalidSignature) {
+		t.Fatalf("err = %v, want errInvalidSignature", err)
+	}
+	assertOutputContains(t, out, "No differences.", "Signature", "Token A: INVALID", "Token B: INVALID")
+}
+
+func TestDiff_JWEJSONSerializationFields(t *testing.T) {
+	key := generateRSAKey(t)
+	keyFile := writeKeyFile(t, key)
+	mk := func(aad string) string {
+		return encryptMultiJWEJSON(t,
+			[]jose.Recipient{{Algorithm: jose.RSA_OAEP_256, Key: &key.PublicKey, KeyID: "enc-1"}},
+			[]byte(`{"sub":"same"}`), []byte(aad))
+	}
+	out, _, err := runDiffCLI(t, "--color=never", "--exit-code", "--key", keyFile, mk("context-a"), mk("context-b"))
+	if !errors.Is(err, errTokensDiffer) {
+		t.Fatalf("err = %v, want errTokensDiffer\n%s", err, out)
+	}
+	assertOutputContains(t, out, "JSON Serialization", "aad")
+
+	jsonOut, _, _ := runDiffCLI(t, "--json", "--key", keyFile, mk("context-a"), mk("context-b"))
+	m := decodeDiffJSONOut(t, jsonOut)
+	if m["equal"] != false || m["jsonSerialization"] == nil {
+		t.Errorf("want equal=false with jsonSerialization fields: %s", jsonOut)
+	}
 }

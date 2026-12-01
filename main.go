@@ -390,10 +390,11 @@ func printVerificationNotesFor(errw io.Writer, prefix string, l *tokenLayer, key
 		return
 	}
 	for layer := l.nested; layer != nil; layer = layer.nested {
+		v := layer.layerVerdict()
 		switch {
 		case layer.sigSkipped != "":
 			_, _ = fmt.Fprintf(errw, "Note: %s--key could not be used to verify the nested JWS (%s); its signature was not checked. Pass --verify-key with the issuer's key.\n", prefix, layer.sigSkipped)
-		case layer.sig != nil && !layer.sig.valid:
+		case v != nil && !v.valid:
 			_, _ = fmt.Fprintf(errw, "Note: %sthe nested JWS was checked with the decryption key (--key), which verifies it only if that same key signed it. If the issuer signed with its own key, pass --verify-key with the issuer's key.\n", prefix)
 		}
 	}

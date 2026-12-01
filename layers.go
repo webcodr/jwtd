@@ -419,10 +419,34 @@ func (l *tokenLayer) signatureFailure() *verdict {
 			}
 		}
 		if l.sdjwt != nil && l.sdjwt.kb != nil && l.sdjwt.kb.sig != nil && !l.sdjwt.kb.sig.valid {
-			return l.sdjwt.kb.sig
+			return &verdict{reason: "Key Binding JWT: " + l.sdjwt.kb.sig.reason}
 		}
 	}
 	return nil
+}
+
+// layerVerdict is this layer's own signature verdict, or nil when none ran. A
+// JWS JSON Serialization layer carries one verdict per signature entry and no
+// l.sig, so its first invalid entry, else its last valid one, stands for it:
+// a renderer that read only l.sig showed nothing for a multi-signature token
+// whose failed check still decided the exit code.
+func (l *tokenLayer) layerVerdict() *verdict {
+	if l.sig != nil {
+		return l.sig
+	}
+	if l.jsonJWS == nil {
+		return nil
+	}
+	var found *verdict
+	for i := range l.jsonJWS.signatures {
+		if s := l.jsonJWS.signatures[i].sig; s != nil {
+			if !s.valid {
+				return s
+			}
+			found = s
+		}
+	}
+	return found
 }
 
 // sdjwtBindingFailure returns the outermost SD-JWT disclosure or KB-JWT
@@ -433,13 +457,22 @@ func (l *tokenLayer) sdjwtBindingFailure() string {
 		if l.sdjwt == nil {
 			continue
 		}
-		if !l.sdjwt.disclosuresValid {
-			return l.sdjwt.disclosureError
+		if reason := l.sdjwt.bindingFailure(); reason != "" {
+			return reason
 		}
-		if l.sdjwt.kb != nil {
-			if prob := l.sdjwt.kb.bindingProblem(); prob != "" {
-				return "Key Binding JWT: " + prob
-			}
+	}
+	return ""
+}
+
+// bindingFailure is this SD-JWT's disclosure or Key Binding JWT binding
+// failure reason, or "" when everything it carries binds.
+func (sd *parsedSDJWT) bindingFailure() string {
+	if !sd.disclosuresValid {
+		return sd.disclosureError
+	}
+	if sd.kb != nil {
+		if prob := sd.kb.bindingProblem(); prob != "" {
+			return "Key Binding JWT: " + prob
 		}
 	}
 	return ""
