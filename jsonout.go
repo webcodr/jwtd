@@ -69,6 +69,16 @@ type jweEncrypted struct {
 // (errInvalidSignature or errInvalidClaims) so the exit code matches the human
 // path; an invalid signature at any depth takes precedence.
 func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
+	return decodeLayerJSONWith(w, l, checks, writeJSON)
+}
+
+// decodeLayerNDJSON writes the same JSON object as decodeLayerJSON on a single
+// line (NDJSON) for --stream --json.
+func decodeLayerNDJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
+	return decodeLayerJSONWith(w, l, checks, writeCompactJSON)
+}
+
+func decodeLayerJSONWith(w io.Writer, l *tokenLayer, checks claimChecks, writeFn func(io.Writer, any) error) error {
 	top := layerJSON(l)
 
 	var invalid error
@@ -105,7 +115,7 @@ func decodeLayerJSON(w io.Writer, l *tokenLayer, checks claimChecks) error {
 		}
 	}
 
-	if err := writeJSON(w, top); err != nil {
+	if err := writeFn(w, top); err != nil {
 		return err
 	}
 	return invalid
