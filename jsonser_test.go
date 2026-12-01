@@ -360,6 +360,31 @@ func TestJSONSer_JWSRejectionsAndAlgConfusion(t *testing.T) {
 		t.Fatalf("expected flattened+general conflict error, got %v", err)
 	}
 
+	// A General envelope mixed with Flattened top-level members is refused:
+	// the top-level members would otherwise be silently ignored.
+	general := makeGeneralJWSJSON(t, []byte(`{"sub":"x"}`), []struct {
+		protected   map[string]any
+		unprotected map[string]any
+		method      jwt.SigningMethod
+		key         any
+	}{{protected: map[string]any{"alg": "RS256"}, method: jwt.SigningMethodRS256, key: rsaKey}})
+	for _, member := range []string{`"protected":"e30"`, `"header":{"kid":"x"}`} {
+		mixed := strings.TrimSuffix(general, "}") + "," + member + "}"
+		_, _, err = runCLI(t, mixed)
+		if err == nil || !strings.Contains(err.Error(), `cannot combine "signatures" with top-level`) {
+			t.Fatalf("General JWS with %s: expected mixed-envelope error, got %v", member, err)
+		}
+	}
+	// A top-level encrypted_key beside "recipients" is ignored by go-jose, so
+	// one that differs from the first recipient's is refused. (A copy of it is
+	// what go-jose's FullSerialize writes, and stays accepted: the General JWE
+	// fixtures in TestJSONSer_JWEFlattenedGeneralMultiRecipientAndAAD carry it.)
+	mixedJWE := `{"protected":"eyJlbmMiOiJBMjU2R0NNIn0","recipients":[{"header":{"alg":"RSA-OAEP-256"},"encrypted_key":"YWJj"}],"encrypted_key":"ZGVm","iv":"YWJj","ciphertext":"YWJj","tag":"YWJj"}`
+	_, _, err = runCLI(t, mixedJWE)
+	if err == nil || !strings.Contains(err.Error(), `top-level "encrypted_key" that differs`) {
+		t.Fatalf("General JWE with a differing top-level encrypted_key: expected mixed-envelope error, got %v", err)
+	}
+
 	// Trailing JSON after JWS JSON rejected.
 	_, _, err = runCLI(t, dupHdr+" {}")
 	if err == nil || !strings.Contains(err.Error(), "multiple JSON values") {
@@ -606,3 +631,61 @@ var (
 	_ *rsa.PrivateKey
 	_ *ecdsa.PrivateKey
 )
+
+// TestJSONSer_JWERecipientKIDsCheckedUpFront pins that a non-string kid fails a
+// multi-recipient JWE wherever it sits. Checked lazily, recipient [1]'s was
+// never examined when recipient [0]'s key loaded and DecryptMulti succeeded.
+func TestJSONSer_JWERecipientKIDsCheckedUpFront(t *testing.T) {
+	k1, k2 := generateRSAKey(t), generateDistinctRSAKey(t)
+	tok := encryptMultiJWEJSON(t,
+		[]jose.Recipient{
+			{Algorithm: jose.RSA_OAEP_256, Key: &k1.PublicKey, KeyID: "enc-1"},
+			{Algorithm: jose.RSA_OAEP_256, Key: &k2.PublicKey, KeyID: "enc-2"},
+		},
+		[]byte(`{"sub":"x"}`), nil)
+	if !strings.Contains(tok, `"kid":"enc-2"`) {
+		t.Fatalf("fixture does not carry recipient [1]'s kid where expected: %s", tok)
+	}
+	// Per-recipient headers are unprotected, so this leaves the token decryptable.
+	tampered := strings.Replace(tok, `"kid":"enc-2"`, `"kid":123`, 1)
+	_, _, err := runCLI(t, "--color=never", "--key", writeKeyFile(t, k1), tampered)
+	if !errors.Is(err, errNonStringKID) {
+		t.Fatalf("err = %v, want a non-string kid refusal", err)
+	}
+}
+
+func TestSameKey(t *testing.T) {
+	k := generateRSAKey(t)
+	file := writeKeyFile(t, k)
+	a, err := loadKey(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := loadKey(file) // parsed again: a distinct value, the same key
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec := generateECKey(t)
+	ed := generateEd25519Key(t)
+	cases := []struct {
+		name string
+		a, b any
+		want bool
+	}{
+		{"same RSA key parsed twice", a, b, true},
+		{"different RSA keys", k, generateDistinctRSAKey(t), false},
+		{"RSA private vs public", k, &k.PublicKey, false},
+		{"same RSA public key", &k.PublicKey, &k.PublicKey, true},
+		{"same EC key", ec, ec, true},
+		{"same Ed25519 key", ed, ed, true},
+		{"equal secrets", []byte("secret"), []byte("secret"), true},
+		{"different secrets", []byte("secret"), []byte("secreT"), false},
+		{"secret vs key", []byte("secret"), k, false},
+		{"unknown type", struct{}{}, struct{}{}, false},
+	}
+	for _, tc := range cases {
+		if got := sameKey(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: sameKey = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

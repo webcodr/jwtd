@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +94,16 @@ type layerDiff struct {
 	payloadEqual bool
 	signature    *signatureDiff
 
+	// rawPayload compares JWS payloads that are not both claims sets.
+	rawPayload *plaintextDiff
+	// sd compares SD-JWT bindings and Key Binding JWTs.
+	sd *sdjwtDiff
+
+	// jsonSer compares JWE JSON Serialization fields outside the protected
+	// header; nil unless either token uses the JSON Serialization.
+	jsonSer      []fieldDiff
+	jsonSerEqual bool
+
 	encrypted        *encryptedDiff
 	decryptedPayload *plaintextDiff
 	nested           *layerDiff
@@ -157,21 +168,13 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 			header:       header,
 			headerEqual:  headerEqual,
 		}
-		if va, vb := a.innermostVerdict(), b.innermostVerdict(); va != nil || vb != nil {
+		if va, vb := a.tokenVerdict(), b.tokenVerdict(); va != nil || vb != nil {
 			d.signature = &signatureDiff{
 				equal:    false,
+				sigA:     layerSigString(a),
+				sigB:     layerSigString(b),
 				verdictA: va,
 				verdictB: vb,
-			}
-			if a.jws != nil {
-				d.signature.sigA = a.jws.parts[2]
-			} else if a.sdjwt != nil {
-				d.signature.sigA = a.sdjwt.issuer.parts[2]
-			}
-			if b.jws != nil {
-				d.signature.sigB = b.jws.parts[2]
-			} else if b.sdjwt != nil {
-				d.signature.sigB = b.sdjwt.issuer.parts[2]
 			}
 		}
 		return d
@@ -189,8 +192,9 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 		}
 		payload, payloadEqual := diffMaps(map[string]any(claimsA), map[string]any(claimsB), true)
 		sigEqual := a.sdjwt.issuer.parts[2] == b.sdjwt.issuer.parts[2]
+		sd := diffSDJWT(a.sdjwt, b.sdjwt)
 		return &layerDiff{
-			equal:        headerEqual && payloadEqual && sigEqual,
+			equal:        headerEqual && payloadEqual && sigEqual && sd.equal,
 			tokenAType:   "sd-jwt",
 			tokenBType:   "sd-jwt",
 			headerLabel:  "Header",
@@ -205,55 +209,44 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 				verdictA: a.sig,
 				verdictB: b.sig,
 			},
+			sd: sd,
 		}
 	}
 
 	if a.jws != nil || a.jsonJWS != nil {
-		hdrA, hdrB := tokenLayerHeader(a), tokenLayerHeader(b)
+		hdrA, hdrB := jwsDiffHeaders(a, b)
 		header, headerEqual := diffMaps(hdrA, hdrB, false)
 
 		sigA, sigB := layerSigString(a), layerSigString(b)
 		sigEqual := sigA == sigB
-		sigDiff := &signatureDiff{
-			equal:    sigEqual,
-			sigA:     sigA,
-			sigB:     sigB,
-			verdictA: a.innermostVerdict(),
-			verdictB: b.innermostVerdict(),
-		}
-
-		claimsA, rawA := layerClaimsOrRaw(a)
-		claimsB, rawB := layerClaimsOrRaw(b)
-		if claimsA != nil && claimsB != nil {
-			payload, payloadEqual := diffMaps(claimsA, claimsB, true)
-			return &layerDiff{
-				equal:        headerEqual && payloadEqual && sigEqual,
-				tokenAType:   "jwt",
-				tokenBType:   "jwt",
-				headerLabel:  "Header",
-				header:       header,
-				headerEqual:  headerEqual,
-				payload:      payload,
-				payloadEqual: payloadEqual,
-				signature:    sigDiff,
-			}
-		}
-
-		pEqual := bytes.Equal(rawA, rawB)
-		return &layerDiff{
-			equal:       headerEqual && pEqual && sigEqual,
+		d := &layerDiff{
 			tokenAType:  "jwt",
 			tokenBType:  "jwt",
 			headerLabel: "Header",
 			header:      header,
 			headerEqual: headerEqual,
-			decryptedPayload: &plaintextDiff{
-				equal:  pEqual,
-				oldRaw: rawA,
-				newRaw: rawB,
+			signature: &signatureDiff{
+				equal:    sigEqual,
+				sigA:     sigA,
+				sigB:     sigB,
+				verdictA: a.layerVerdict(),
+				verdictB: b.layerVerdict(),
 			},
-			signature: sigDiff,
 		}
+
+		claimsA, claimsB := layerClaims(a), layerClaims(b)
+		if claimsA != nil && claimsB != nil {
+			d.payload, d.payloadEqual = diffMaps(claimsA, claimsB, true)
+			d.equal = headerEqual && d.payloadEqual && sigEqual
+			return d
+		}
+		// At least one payload is not a claims set, so the two are compared as
+		// payloads: a claims set on one side is its payload bytes, never a
+		// missing value that an empty payload on the other side would equal.
+		d.rawPayload = diffPlaintext(layerPayloadBytes(a), layerPayloadBytes(b))
+		d.payloadEqual = d.rawPayload.equal
+		d.equal = headerEqual && d.payloadEqual && sigEqual
+		return d
 	}
 
 	// Both layers are JWE.
@@ -265,22 +258,21 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 		header:      header,
 		headerEqual: headerEqual,
 	}
+	// The JSON Serialization carries headers and AAD outside the protected
+	// header. The AAD is authenticated and the unprotected headers select keys,
+	// so a difference in either is a difference in the token.
+	if a.jweJSON != nil || b.jweJSON != nil {
+		d.jsonSer, d.jsonSerEqual = diffMaps(jweSerializationFields(a), jweSerializationFields(b), false)
+		headerEqual = headerEqual && d.jsonSerEqual
+	}
 
 	if !a.decrypted && !b.decrypted {
 		rawEqual := a.jweToken == b.jweToken
-		partsA := jweEncryptedFromToken(a.jweToken)
-		if a.jweJSON != nil {
-			partsA = jsonJWEParts(a.jweJSON)
-		}
-		partsB := jweEncryptedFromToken(b.jweToken)
-		if b.jweJSON != nil {
-			partsB = jsonJWEParts(b.jweJSON)
-		}
 		d.encrypted = &encryptedDiff{
 			equal:   rawEqual,
 			bothRaw: true,
-			partsA:  partsA,
-			partsB:  partsB,
+			partsA:  layerEncryptedParts(a),
+			partsB:  layerEncryptedParts(b),
 			note:    "encrypted; pass --key to decrypt and compare payloads",
 		}
 		d.equal = headerEqual && rawEqual
@@ -294,11 +286,11 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 		}
 		d.encrypted = &encryptedDiff{
 			equal:  false,
-			partsA: jweEncryptedFromToken(a.jweToken),
-			partsB: jweEncryptedFromToken(b.jweToken),
+			partsA: layerEncryptedParts(a),
+			partsB: layerEncryptedParts(b),
 			note:   note,
 		}
-		if va, vb := a.innermostVerdict(), b.innermostVerdict(); va != nil || vb != nil {
+		if va, vb := a.tokenVerdict(), b.tokenVerdict(); va != nil || vb != nil {
 			d.signature = &signatureDiff{equal: false, verdictA: va, verdictB: vb}
 		}
 		d.equal = false
@@ -308,15 +300,15 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 	// Both JWEs are decrypted.
 	if a.nested != nil && b.nested != nil {
 		d.nested = diffLayers(a.nested, b.nested)
-		switch {
-		case a.nested.jws != nil && b.nested.jws != nil:
-			d.nestedLabel = "Decrypted Payload (nested JWT)"
-		case a.nested.sdjwt != nil && b.nested.sdjwt != nil:
-			d.nestedLabel = "Decrypted Payload (nested SD-JWT)"
-		case a.nested.jwe != nil && b.nested.jwe != nil:
-			d.nestedLabel = "Decrypted Payload (nested JWE)"
-		default:
+		switch ta, tb := tokenLayerType(a.nested), tokenLayerType(b.nested); {
+		case ta != tb:
 			d.nestedLabel = "Decrypted Payload (nested token)"
+		case ta == "sd-jwt":
+			d.nestedLabel = "Decrypted Payload (nested SD-JWT)"
+		case ta == "jwt":
+			d.nestedLabel = "Decrypted Payload (nested JWT)"
+		default:
+			d.nestedLabel = "Decrypted Payload (nested JWE)"
 		}
 		d.equal = headerEqual && d.nested.equal
 		return d
@@ -333,7 +325,7 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 			equal: false,
 			note:  note,
 		}
-		if va, vb := a.innermostVerdict(), b.innermostVerdict(); va != nil || vb != nil {
+		if va, vb := a.tokenVerdict(), b.tokenVerdict(); va != nil || vb != nil {
 			d.signature = &signatureDiff{equal: false, verdictA: va, verdictB: vb}
 		}
 		d.equal = false
@@ -341,42 +333,127 @@ func diffLayers(a, b *tokenLayer) *layerDiff {
 	}
 
 	// Neither decrypted to a nested token; compare plaintexts.
+	d.decryptedPayload = diffPlaintext(a.plaintext, b.plaintext)
+	d.equal = headerEqual && d.decryptedPayload.equal
+	return d
+}
+
+// diffPlaintext compares two payloads that are not both claims sets: as JSON
+// objects field by field, as other JSON values, or as raw bytes.
+func diffPlaintext(a, b []byte) *plaintextDiff {
 	var valA, valB any
-	errA := decodeJSON(a.plaintext, &valA)
-	errB := decodeJSON(b.plaintext, &valB)
+	errA := decodeJSON(a, &valA)
+	errB := decodeJSON(b, &valB)
 	if errA == nil && errB == nil {
 		mapA, okA := valA.(map[string]any)
 		mapB, okB := valB.(map[string]any)
 		if okA && okB && mapA != nil && mapB != nil {
-			fields, pEqual := diffMaps(mapA, mapB, true)
-			d.decryptedPayload = &plaintextDiff{
-				equal:      pEqual,
-				bothObject: true,
-				bothJSON:   true,
-				fields:     fields,
-			}
-			d.equal = headerEqual && pEqual
-			return d
+			fields, equal := diffMaps(mapA, mapB, true)
+			return &plaintextDiff{equal: equal, bothObject: true, bothJSON: true, fields: fields}
 		}
-		pEqual := jsonEqual(valA, valB)
-		d.decryptedPayload = &plaintextDiff{
-			equal:    pEqual,
-			bothJSON: true,
-			oldVal:   valA,
-			newVal:   valB,
-		}
-		d.equal = headerEqual && pEqual
-		return d
+		return &plaintextDiff{equal: jsonEqual(valA, valB), bothJSON: true, oldVal: valA, newVal: valB}
 	}
+	return &plaintextDiff{equal: bytes.Equal(a, b), oldRaw: a, newRaw: b}
+}
 
-	pEqual := bytes.Equal(a.plaintext, b.plaintext)
-	d.decryptedPayload = &plaintextDiff{
-		equal:  pEqual,
-		oldRaw: a.plaintext,
-		newRaw: b.plaintext,
+// sdjwtDiff compares what an SD-JWT carries besides its issuer-signed JWT:
+// whether its disclosures and Key Binding JWT bind, and the Key Binding JWT.
+type sdjwtDiff struct {
+	equal bool
+	// problemA and problemB are each token's binding failure, "" when it binds.
+	problemA string
+	problemB string
+	// kb is set when both tokens carry a Key Binding JWT; kbNote when only one
+	// does.
+	kb       *layerDiff
+	kbA, kbB *tokenLayer
+	kbNote   string
+}
+
+// diffSDJWT compares SD-JWT bindings and Key Binding JWTs. A token whose
+// binding failed is never equal to anything: its reconstructed claims fall
+// back to the issuer payload, so comparing claims alone would report a
+// tampered presentation identical to the one it was tampered from.
+func diffSDJWT(a, b *parsedSDJWT) *sdjwtDiff {
+	sd := &sdjwtDiff{problemA: a.bindingFailure(), problemB: b.bindingFailure()}
+	switch {
+	case a.kb != nil && b.kb != nil:
+		sd.kbA = &tokenLayer{jws: a.kb.jws, sig: a.kb.sig}
+		sd.kbB = &tokenLayer{jws: b.kb.jws, sig: b.kb.sig}
+		sd.kb = diffLayers(sd.kbA, sd.kbB)
+	case a.kb != nil:
+		sd.kbNote = "token A has a Key Binding JWT; token B has none"
+	case b.kb != nil:
+		sd.kbNote = "token A has no Key Binding JWT; token B has one"
 	}
-	d.equal = headerEqual && pEqual
-	return d
+	sd.equal = sd.problemA == "" && sd.problemB == "" && sd.kbNote == "" && (sd.kb == nil || sd.kb.equal)
+	return sd
+}
+
+// jwsDiffHeaders returns the headers two JWS layers are compared by. A JWS
+// JSON Serialization with several signatures has a header per signature, and
+// the signed and unsigned parts of each are kept apart, so every entry is
+// compared rather than only the first.
+func jwsDiffHeaders(a, b *tokenLayer) (map[string]any, map[string]any) {
+	multi := func(l *tokenLayer) bool { return l.jsonJWS != nil && len(l.jsonJWS.signatures) > 1 }
+	if !multi(a) && !multi(b) {
+		return tokenLayerHeader(a), tokenLayerHeader(b)
+	}
+	return perSignatureHeaders(a), perSignatureHeaders(b)
+}
+
+func perSignatureHeaders(l *tokenLayer) map[string]any {
+	out := map[string]any{}
+	if l.jws != nil {
+		out["signatures[0]"] = map[string]any{"protected": l.jws.header}
+		return out
+	}
+	for i, s := range l.jsonJWS.signatures {
+		entry := map[string]any{}
+		if s.protected != nil {
+			entry["protected"] = s.protected
+		}
+		if s.unprotected != nil {
+			entry["header"] = s.unprotected
+		}
+		out[fmt.Sprintf("signatures[%d]", i)] = entry
+	}
+	return out
+}
+
+// jweSerializationFields returns the parts of a JWE JSON Serialization outside
+// the protected header: the serialization form, the shared unprotected header,
+// the AAD, and each recipient's header. Encrypted keys are left out because
+// they differ on every encryption, as they do for compact JWEs.
+func jweSerializationFields(l *tokenLayer) map[string]any {
+	if l.jweJSON == nil {
+		return map[string]any{"serialization": "compact"}
+	}
+	meta := l.jweJSON
+	m := map[string]any{"serialization": meta.serialization}
+	if meta.unprotected != nil {
+		m["unprotected"] = meta.unprotected
+	}
+	if meta.aad != "" {
+		m["aad"] = meta.aad
+	}
+	recipients := map[string]any{}
+	for i, r := range meta.recipients {
+		entry := map[string]any{}
+		if r.header != nil {
+			entry["header"] = r.header
+		}
+		recipients[fmt.Sprintf("[%d]", i)] = entry
+	}
+	m["recipients"] = recipients
+	return m
+}
+
+func layerEncryptedParts(l *tokenLayer) *jweEncrypted {
+	if l.jweJSON != nil {
+		return jsonJWEParts(l.jweJSON)
+	}
+	return jweEncryptedFromToken(l.jweToken)
 }
 
 // diffMaps compares two JSON objects recursively. When timestamps is true,
@@ -616,12 +693,20 @@ func renderDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, opts diffRende
 	return diffOutcomeError(a, b, d, opts.exitCode)
 }
 
+// diffOutcomeError returns the exit-code sentinel. Every failure it reports is
+// also rendered by the diff itself, because the sentinels are silenced.
 func diffOutcomeError(a, b *tokenLayer, d *layerDiff, exitCode bool) error {
 	if f := a.signatureFailure(); f != nil {
 		return fmt.Errorf("%w: token A: %s", errInvalidSignature, f.reason)
 	}
 	if f := b.signatureFailure(); f != nil {
 		return fmt.Errorf("%w: token B: %s", errInvalidSignature, f.reason)
+	}
+	if reason := a.sdjwtBindingFailure(); reason != "" {
+		return fmt.Errorf("%w: token A: %s", errInvalidSDJWT, reason)
+	}
+	if reason := b.sdjwtBindingFailure(); reason != "" {
+		return fmt.Errorf("%w: token B: %s", errInvalidSDJWT, reason)
 	}
 	if exitCode && !d.equal {
 		return errTokensDiffer
@@ -633,20 +718,29 @@ func diffOutcomeError(a, b *tokenLayer, d *layerDiff, exitCode bool) error {
 // and --all is off, so verification results are still visible.
 func renderVerdictSummary(w io.Writer, a, b *tokenLayer) error {
 	for la, lb := a, b; la != nil && lb != nil; la, lb = la.nested, lb.nested {
-		if la.sig == nil && lb.sig == nil {
-			continue
-		}
-		if _, err := fmt.Fprintln(w); err != nil {
+		if err := renderVerdictSection(w, "Signature", la.layerVerdict(), lb.layerVerdict()); err != nil {
 			return err
 		}
-		if err := labelStyle.fprintln(w, "Signature"); err != nil {
-			return err
-		}
-		if err := renderTokenVerdicts(w, la.sig, lb.sig); err != nil {
-			return err
+		if la.sdjwt != nil && lb.sdjwt != nil && la.sdjwt.kb != nil && lb.sdjwt.kb != nil {
+			if err := renderVerdictSection(w, "Key Binding Signature", la.sdjwt.kb.sig, lb.sdjwt.kb.sig); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func renderVerdictSection(w io.Writer, label string, va, vb *verdict) error {
+	if va == nil && vb == nil {
+		return nil
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if err := labelStyle.fprintln(w, label); err != nil {
+		return err
+	}
+	return renderTokenVerdicts(w, va, vb)
 }
 
 func sectionBreak(w io.Writer, first *bool) error {
@@ -704,14 +798,14 @@ func renderLayerDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, showAll b
 			if err := renderFieldDiffs(w, d.payload, 1, showAll); err != nil {
 				return err
 			}
-		} else if d.decryptedPayload != nil && (!d.decryptedPayload.equal || showAll) {
+		} else if d.rawPayload != nil && (!d.rawPayload.equal || showAll) {
 			if err := sectionBreak(w, first); err != nil {
 				return err
 			}
 			if err := labelStyle.fprintln(w, "Payload"); err != nil {
 				return err
 			}
-			if err := renderPlaintextDiff(w, d.decryptedPayload, showAll); err != nil {
+			if err := renderPlaintextDiff(w, d.rawPayload, showAll); err != nil {
 				return err
 			}
 		}
@@ -743,10 +837,25 @@ func renderLayerDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, showAll b
 				}
 			}
 		}
+		if d.sd != nil {
+			return renderSDJWTDiffHuman(w, d.sd, showAll, first)
+		}
 		return nil
 	}
 
 	// Both layers are JWE.
+	if d.jsonSer != nil && hasVisibleFields(d.jsonSer, showAll) {
+		if err := sectionBreak(w, first); err != nil {
+			return err
+		}
+		if err := labelStyle.fprintln(w, "JSON Serialization"); err != nil {
+			return err
+		}
+		if err := renderFieldDiffs(w, d.jsonSer, 1, showAll); err != nil {
+			return err
+		}
+	}
+
 	if d.encrypted != nil {
 		if !d.encrypted.equal || showAll {
 			if err := sectionBreak(w, first); err != nil {
@@ -809,9 +918,69 @@ func renderLayerDiffHuman(w io.Writer, a, b *tokenLayer, d *layerDiff, showAll b
 	return nil
 }
 
+// renderSDJWTDiffHuman renders SD-JWT binding failures and the Key Binding JWT
+// comparison. A binding failure is printed whenever there is one: it decides
+// the exit code, and its sentinel is silenced.
+func renderSDJWTDiffHuman(w io.Writer, sd *sdjwtDiff, showAll bool, first *bool) error {
+	if sd.problemA != "" || sd.problemB != "" {
+		if err := sectionBreak(w, first); err != nil {
+			return err
+		}
+		if err := labelStyle.fprintln(w, "SD-JWT Binding"); err != nil {
+			return err
+		}
+		for _, entry := range []struct{ label, problem string }{{"Token A", sd.problemA}, {"Token B", sd.problemB}} {
+			if entry.problem == "" {
+				continue
+			}
+			if err := invalidStyle.fprintln(w, "  "+entry.label+": INVALID"); err != nil {
+				return err
+			}
+			if err := dimStyle.fprintf(w, "    %s\n", escapeCertText(entry.problem)); err != nil {
+				return err
+			}
+		}
+	}
+
+	if sd.kbNote != "" {
+		if err := sectionBreak(w, first); err != nil {
+			return err
+		}
+		if err := labelStyle.fprintln(w, "Key Binding JWT"); err != nil {
+			return err
+		}
+		return dimStyle.fprintf(w, "  %s\n", sd.kbNote)
+	}
+	if sd.kb == nil || (sd.kb.equal && !showAll && sd.kbA.sig == nil && sd.kbB.sig == nil) {
+		return nil
+	}
+	var kbBuf bytes.Buffer
+	kbFirst := true
+	if err := renderLayerDiffHuman(&kbBuf, sd.kbA, sd.kbB, sd.kb, showAll, &kbFirst); err != nil {
+		return err
+	}
+	if kbBuf.Len() == 0 {
+		return nil
+	}
+	if err := sectionBreak(w, first); err != nil {
+		return err
+	}
+	if err := labelStyle.fprintln(w, "Key Binding JWT"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	_, err := w.Write(kbBuf.Bytes())
+	return err
+}
+
 func (l *tokenLayer) hasVerdict() bool {
 	for ; l != nil; l = l.nested {
-		if l.sig != nil {
+		if l.layerVerdict() != nil {
+			return true
+		}
+		if l.sdjwt != nil && l.sdjwt.kb != nil && l.sdjwt.kb.sig != nil {
 			return true
 		}
 	}
@@ -819,6 +988,9 @@ func (l *tokenLayer) hasVerdict() bool {
 }
 
 func layerSigString(l *tokenLayer) string {
+	if l.sdjwt != nil {
+		return l.sdjwt.issuer.parts[2]
+	}
 	if l.jws != nil {
 		return l.jws.parts[2]
 	}
@@ -832,46 +1004,61 @@ func layerSigString(l *tokenLayer) string {
 	return ""
 }
 
-func layerClaimsOrRaw(l *tokenLayer) (map[string]any, []byte) {
-	if l.jws != nil {
-		if l.jws.claims != nil {
-			return map[string]any(l.jws.claims), nil
-		}
-		return nil, l.jws.rawPayload
+// layerClaims returns a JWS layer's claims set, or nil when its payload is not
+// one.
+func layerClaims(l *tokenLayer) map[string]any {
+	if l.jws != nil && l.jws.claims != nil {
+		return map[string]any(l.jws.claims)
 	}
-	if l.jsonJWS != nil {
-		if l.jsonJWS.claims != nil {
-			return map[string]any(l.jsonJWS.claims), nil
-		}
-		return nil, l.jsonJWS.rawPayload
+	if l.jsonJWS != nil && l.jsonJWS.claims != nil {
+		return map[string]any(l.jsonJWS.claims)
 	}
-	return nil, nil
+	return nil
 }
 
+// layerPayloadBytes returns a JWS layer's decoded payload, claims set or not.
+func layerPayloadBytes(l *tokenLayer) []byte {
+	if l.jws != nil {
+		if l.jws.claims == nil {
+			return l.jws.rawPayload
+		}
+		// The segment already decoded once while parsing.
+		b, _ := base64.RawURLEncoding.DecodeString(l.jws.parts[1])
+		return b
+	}
+	if l.jsonJWS != nil {
+		return l.jsonJWS.rawPayload
+	}
+	return nil
+}
+
+// innermostVerdict returns the verdict of the deepest layer that has one.
 func (l *tokenLayer) innermostVerdict() *verdict {
 	var found *verdict
 	for ; l != nil; l = l.nested {
-		if l.sig != nil {
-			found = l.sig
-		} else if l.jsonJWS != nil {
-			for i := range l.jsonJWS.signatures {
-				if s := l.jsonJWS.signatures[i].sig; s != nil {
-					found = s
-					if !s.valid {
-						break
-					}
-				}
-			}
+		if v := l.layerVerdict(); v != nil {
+			found = v
 		}
 	}
 	return found
+}
+
+// tokenVerdict is the one verdict shown for a whole token where its layers are
+// not compared side by side: its outermost failure, wherever in the chain it
+// is (a Key Binding JWT included), else its innermost verdict. A failure that
+// sets the exit code is therefore always the one on screen.
+func (l *tokenLayer) tokenVerdict() *verdict {
+	if f := l.signatureFailure(); f != nil {
+		return f
+	}
+	return l.innermostVerdict()
 }
 
 // renderSideVerdicts prints signature verdicts when the two tokens have
 // mismatched shapes (e.g. JWT vs JWE, or nested JWT vs plaintext JWE) so any
 // verification check that ran is still shown.
 func renderSideVerdicts(w io.Writer, a, b *tokenLayer, first *bool) error {
-	va, vb := a.innermostVerdict(), b.innermostVerdict()
+	va, vb := a.tokenVerdict(), b.tokenVerdict()
 	if va == nil && vb == nil {
 		return nil
 	}
@@ -900,7 +1087,7 @@ func renderTokenVerdicts(w io.Writer, va, vb *verdict) error {
 			if err := invalidStyle.fprintln(w, "  "+entry.label+": INVALID"); err != nil {
 				return err
 			}
-			if err := dimStyle.fprintf(w, "    %s\n", entry.v.reason); err != nil {
+			if err := dimStyle.fprintf(w, "    %s\n", escapeCertText(entry.v.reason)); err != nil {
 				return err
 			}
 		}
@@ -1216,17 +1403,28 @@ type plaintextDiffJSON struct {
 	Note   string          `json:"note,omitempty"`
 }
 
+type sdjwtDiffJSON struct {
+	Equal          bool           `json:"equal"`
+	TokenAProblem  string         `json:"tokenAProblem,omitempty"`
+	TokenBProblem  string         `json:"tokenBProblem,omitempty"`
+	KeyBinding     *layerDiffJSON `json:"keyBinding,omitempty"`
+	KeyBindingNote string         `json:"keyBindingNote,omitempty"`
+}
+
 type layerDiffJSON struct {
-	Equal            bool               `json:"equal"`
-	TokenA           string             `json:"tokenA"`
-	TokenB           string             `json:"tokenB"`
-	Header           []fieldDiffJSON    `json:"header,omitempty"`
-	ProtectedHeader  []fieldDiffJSON    `json:"protectedHeader,omitempty"`
-	Payload          []fieldDiffJSON    `json:"payload,omitempty"`
-	Signature        *signatureDiffJSON `json:"signature,omitempty"`
-	Encrypted        *encryptedDiffJSON `json:"encrypted,omitempty"`
-	DecryptedPayload *plaintextDiffJSON `json:"decryptedPayload,omitempty"`
-	Nested           *layerDiffJSON     `json:"nested,omitempty"`
+	Equal             bool               `json:"equal"`
+	TokenA            string             `json:"tokenA"`
+	TokenB            string             `json:"tokenB"`
+	Header            []fieldDiffJSON    `json:"header,omitempty"`
+	ProtectedHeader   []fieldDiffJSON    `json:"protectedHeader,omitempty"`
+	Payload           []fieldDiffJSON    `json:"payload,omitempty"`
+	RawPayload        *plaintextDiffJSON `json:"rawPayload,omitempty"`
+	Signature         *signatureDiffJSON `json:"signature,omitempty"`
+	SDJWT             *sdjwtDiffJSON     `json:"sdJwt,omitempty"`
+	JSONSerialization []fieldDiffJSON    `json:"jsonSerialization,omitempty"`
+	Encrypted         *encryptedDiffJSON `json:"encrypted,omitempty"`
+	DecryptedPayload  *plaintextDiffJSON `json:"decryptedPayload,omitempty"`
+	Nested            *layerDiffJSON     `json:"nested,omitempty"`
 }
 
 // renderDiffJSON writes the machine-readable JSON diff and returns any outcome
@@ -1283,41 +1481,26 @@ func buildLayerDiffJSON(d *layerDiff, showAll bool) *layerDiffJSON {
 		}
 	}
 
+	if d.rawPayload != nil {
+		out.RawPayload = buildPlaintextDiffJSON(d.rawPayload, showAll)
+	}
 	if d.decryptedPayload != nil {
-		p := d.decryptedPayload
-		pj := &plaintextDiffJSON{
-			Equal: p.equal,
-			Note:  p.note,
+		out.DecryptedPayload = buildPlaintextDiffJSON(d.decryptedPayload, showAll)
+	}
+	if d.jsonSer != nil {
+		out.JSONSerialization = buildFieldDiffsJSON(d.jsonSer, showAll)
+	}
+	if d.sd != nil {
+		sd := &sdjwtDiffJSON{
+			Equal:          d.sd.equal,
+			TokenAProblem:  d.sd.problemA,
+			TokenBProblem:  d.sd.problemB,
+			KeyBindingNote: d.sd.kbNote,
 		}
-		switch {
-		case p.note != "":
-		case p.bothObject:
-			pj.Fields = buildFieldDiffsJSON(p.fields, showAll)
-		case p.bothJSON:
-			if p.equal {
-				if showAll {
-					v := p.oldVal
-					pj.Value = &v
-				}
-			} else {
-				o, n := p.oldVal, p.newVal
-				pj.Old = &o
-				pj.New = &n
-			}
-		default:
-			if p.equal {
-				if showAll {
-					var v any = string(p.oldRaw)
-					pj.Value = &v
-				}
-			} else {
-				var o any = string(p.oldRaw)
-				var n any = string(p.newRaw)
-				pj.Old = &o
-				pj.New = &n
-			}
+		if d.sd.kb != nil {
+			sd.KeyBinding = buildLayerDiffJSON(d.sd.kb, showAll)
 		}
-		out.DecryptedPayload = pj
+		out.SDJWT = sd
 	}
 
 	if d.nested != nil {
@@ -1325,6 +1508,42 @@ func buildLayerDiffJSON(d *layerDiff, showAll bool) *layerDiffJSON {
 	}
 
 	return out
+}
+
+func buildPlaintextDiffJSON(p *plaintextDiff, showAll bool) *plaintextDiffJSON {
+	pj := &plaintextDiffJSON{
+		Equal: p.equal,
+		Note:  p.note,
+	}
+	switch {
+	case p.note != "":
+	case p.bothObject:
+		pj.Fields = buildFieldDiffsJSON(p.fields, showAll)
+	case p.bothJSON:
+		if p.equal {
+			if showAll {
+				v := p.oldVal
+				pj.Value = &v
+			}
+		} else {
+			o, n := p.oldVal, p.newVal
+			pj.Old = &o
+			pj.New = &n
+		}
+	default:
+		if p.equal {
+			if showAll {
+				var v any = string(p.oldRaw)
+				pj.Value = &v
+			}
+		} else {
+			var o any = string(p.oldRaw)
+			var n any = string(p.newRaw)
+			pj.Old = &o
+			pj.New = &n
+		}
+	}
+	return pj
 }
 
 func buildFieldDiffsJSON(fields []fieldDiff, showAll bool) []fieldDiffJSON {

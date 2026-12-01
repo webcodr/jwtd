@@ -632,3 +632,84 @@ func TestSDJWT_TerminalEscaping(t *testing.T) {
 	}
 	assertEscapedControlRunes(t, []byte(out), '\x7f', '\u0085', '\u202e')
 }
+
+// TestSDJWT_KeyBindingJWTStrictness pins RFC 9901 §4.3 checks that hold with
+// or without an issuer key: the Key Binding JWT is asymmetrically signed, and
+// its required claims have the right types.
+func TestSDJWT_KeyBindingJWTStrictness(t *testing.T) {
+	issuerKey := generateRSAKey(t)
+	holderKey := generateECKey(t)
+	d := makeObjectDisclosure(t, "salt", "given_name", "Jane")
+	issuer := signJWTWithHeader(t, issuerKey, map[string]any{"alg": "RS256"}, jwt.MapClaims{
+		"_sd": []string{sdDigestWith("sha-256", d)},
+		"cnf": map[string]any{"jwk": jwkMapFromKey(t, &holderKey.PublicKey)},
+	})
+	prefix := issuer + "~" + d + "~"
+	sdHash := `"sd_hash":"` + sdDigestWith("sha-256", prefix) + `"`
+
+	cases := []struct {
+		name, header, claims, want string
+	}{
+		{"alg none", `{"alg":"none","typ":"kb+jwt"}`, `{"iat":1,"aud":"v","nonce":"n",` + sdHash + `}`, `alg "none" is not allowed`},
+		{"alg HS256", `{"alg":"HS256","typ":"kb+jwt"}`, `{"iat":1,"aud":"v","nonce":"n",` + sdHash + `}`, `alg "HS256" is not allowed`},
+		{"iat string", `{"alg":"ES256","typ":"kb+jwt"}`, `{"iat":"now","aud":"v","nonce":"n",` + sdHash + `}`, `"iat" must be a NumericDate`},
+		{"iat null", `{"alg":"ES256","typ":"kb+jwt"}`, `{"iat":null,"aud":"v","nonce":"n",` + sdHash + `}`, `"iat" must be a NumericDate`},
+		{"iat unrepresentable", `{"alg":"ES256","typ":"kb+jwt"}`, `{"iat":1e400,"aud":"v","nonce":"n",` + sdHash + `}`, `"iat" must be a NumericDate`},
+		{"aud number", `{"alg":"ES256","typ":"kb+jwt"}`, `{"iat":1,"aud":123,"nonce":"n",` + sdHash + `}`, `"aud" must be a non-empty string`},
+		{"nonce empty", `{"alg":"ES256","typ":"kb+jwt"}`, `{"iat":1,"aud":"v","nonce":"",` + sdHash + `}`, `"nonce" must be a non-empty string`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := prefix + makeJWT(tc.header, tc.claims, "c2ln")
+			_, stderr, err := runCLI(t, "--color=never", tok)
+			if !errors.Is(err, errInvalidSDJWT) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v (stderr %q), want errInvalidSDJWT mentioning %s", err, stderr, tc.want)
+			}
+		})
+	}
+}
+
+// TestSDJWT_CNFKeyConstraintsAreHonoured pins that a cnf.jwk restricted by
+// "use" or "alg" cannot verify a Key Binding JWT outside that restriction.
+func TestSDJWT_CNFKeyConstraintsAreHonoured(t *testing.T) {
+	issuerKey := generateRSAKey(t)
+	issuerPub := writeRSAPublicKeyFile(t, &issuerKey.PublicKey)
+	holderKey := generateECKey(t)
+	for _, tc := range []struct {
+		name       string
+		constraint map[string]any
+		want       string
+	}{
+		{"use enc", map[string]any{"use": "enc"}, `"use" is not "sig"`},
+		{"alg ES384", map[string]any{"alg": "ES384"}, "restricted to a different algorithm"},
+		{"use sig alg ES256", map[string]any{"use": "sig", "alg": "ES256"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jwk := jwkMapFromKey(t, &holderKey.PublicKey)
+			for k, v := range tc.constraint {
+				jwk[k] = v
+			}
+			d := makeObjectDisclosure(t, "salt", "given_name", "Jane")
+			issuer := signJWTWithHeader(t, issuerKey, map[string]any{"alg": "RS256"}, jwt.MapClaims{
+				"_sd": []string{sdDigestWith("sha-256", d)},
+				"cnf": map[string]any{"jwk": jwk},
+			})
+			prefix := issuer + "~" + d + "~"
+			kb := signECJWTWithHeader(t, holderKey, map[string]any{"typ": "kb+jwt"}, jwt.MapClaims{
+				"iat": 1767225600, "aud": "v", "nonce": "n", "sd_hash": sdDigestWith("sha-256", prefix),
+			})
+			out, _, err := runCLI(t, "--color=never", "--key", issuerPub, prefix+kb)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("matching constraints: err = %v\n%s", err, out)
+				}
+				assertOutputContains(t, out, "Key Binding Signature: VALID")
+				return
+			}
+			if !errors.Is(err, errInvalidSignature) {
+				t.Fatalf("err = %v, want errInvalidSignature", err)
+			}
+			assertOutputContains(t, out, "Key Binding Signature: INVALID", tc.want)
+		})
+	}
+}

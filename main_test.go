@@ -2225,3 +2225,80 @@ func TestVerifySignature_RejectsForgedHMACFromSSHPublicKey(t *testing.T) {
 		t.Errorf("forged HMAC token reported as valid:\n%s", buf.String())
 	}
 }
+
+// TestJWSHeaderExtensionsAreRefused pins RFC 7515 §4.1.11 and RFC 7797: jwtd
+// implements no JWS extension, so a "crit" header is refused, and an unencoded
+// ("b64": false) payload is refused rather than base64url-decoded into a
+// payload the issuer never signed.
+func TestJWSHeaderExtensionsAreRefused(t *testing.T) {
+	key := generateRSAKey(t)
+	pub := writeRSAPublicKeyFile(t, &key.PublicKey)
+	signCompact := func(header, payloadSegment string) string {
+		h := base64.RawURLEncoding.EncodeToString([]byte(header))
+		sig, err := jwt.SigningMethodRS256.Sign(h+"."+payloadSegment, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h + "." + payloadSegment + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"a"}`))
+	rawPayload := base64.RawURLEncoding.EncodeToString([]byte("not json"))
+
+	cases := []struct {
+		name, token, want string
+	}{
+		{
+			// The literal ASCII payload an RFC 7797 issuer signed happens to be
+			// the base64url of {"sub":"admin"}: decoding it validated a claims
+			// set that was never signed.
+			name:  "RFC 7797 unencoded payload",
+			token: signCompact(`{"alg":"RS256","b64":false,"crit":["b64"]}`, "eyJzdWIiOiJhZG1pbiJ9"),
+			want:  `"crit"`,
+		},
+		{
+			name:  "b64 false without crit",
+			token: signCompact(`{"alg":"RS256","b64":false}`, "eyJzdWIiOiJhZG1pbiJ9"),
+			want:  `"b64": false`,
+		},
+		{
+			name:  "unknown crit parameter",
+			token: signCompact(`{"alg":"RS256","crit":["exp-ext"],"exp-ext":1}`, claims),
+			want:  `"crit"`,
+		},
+		{
+			name:  "crit on a raw non-JSON payload",
+			token: signCompact(`{"alg":"RS256","crit":["exp-ext"],"exp-ext":1}`, rawPayload),
+			want:  `"crit"`,
+		},
+		{
+			name: "crit in a flattened JWS JSON unprotected header",
+			token: makeFlattenedJWSJSON(t, map[string]any{"alg": "RS256"}, map[string]any{"crit": []string{"x"}},
+				[]byte(`{"sub":"a"}`), jwt.SigningMethodRS256, key),
+			want: `"crit"`,
+		},
+		{
+			name: "b64 false in a flattened JWS JSON protected header",
+			token: makeFlattenedJWSJSON(t, map[string]any{"alg": "RS256", "b64": false, "crit": []string{"b64"}}, nil,
+				[]byte(`{"sub":"a"}`), jwt.SigningMethodRS256, key),
+			want: `"crit"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := runCLI(t, "--color=never", "--key", pub, "--claim", "sub", tc.token)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal mentioning %s", err, tc.want)
+			}
+			if out != "" {
+				t.Errorf("a refused token must print nothing, got %q", out)
+			}
+		})
+	}
+
+	// "b64": true is RFC 7797's spelling of the default and changes nothing.
+	tok := signCompact(`{"alg":"RS256","b64":true}`, claims)
+	out, _, err := runCLI(t, "--color=never", "--key", pub, "--claim", "sub", tok)
+	if err != nil || out != "a\n" {
+		t.Fatalf(`"b64": true: out=%q err=%v`, out, err)
+	}
+}

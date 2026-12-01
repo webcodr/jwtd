@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/go-jose/go-jose/v4"
@@ -127,6 +129,16 @@ func parseJSONJWS(raw map[string]any) (*parsedJSONJWS, error) {
 	if !hasSignatures && !hasSignature {
 		return nil, errors.New(`parsing JWS JSON: expected "signature" (Flattened) or "signatures" (General)`)
 	}
+	// In the General form the headers live in each signature entry; top-level
+	// ones would be silently ignored, so a General envelope carrying them is a
+	// mix of the two forms and is refused (RFC 7515 §7.2.2).
+	if hasSignatures {
+		for _, member := range []string{"protected", "header"} {
+			if _, ok := raw[member]; ok {
+				return nil, fmt.Errorf(`parsing JWS JSON: cannot combine "signatures" with top-level %q`, member)
+			}
+		}
+	}
 
 	out := &parsedJSONJWS{
 		payloadB64: payloadB64,
@@ -226,6 +238,11 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 		return s, err
 	}
 	s.header = merged
+	// The merged header, so a "crit" placed in the unprotected header (where
+	// RFC 7515 forbids it) is refused too.
+	if err := checkJWSHeaderExtensions(s.header); err != nil {
+		return s, err
+	}
 
 	alg, ok := s.header["alg"].(string)
 	if !ok || alg == "" {
@@ -239,6 +256,43 @@ func parseJWSJSONSignature(entry map[string]any) (jwsJSONSignature, error) {
 	return s, nil
 }
 
+// sameKey reports whether two loaded keys are the same key. Every key type the
+// loaders return is a []byte secret or a standard library key with an Equal
+// method; anything else is never treated as a duplicate, so the worst a new
+// type can cost is a repeated attempt.
+func sameKey(a, b any) bool {
+	if sa, ok := a.([]byte); ok {
+		sb, ok := b.([]byte)
+		return ok && bytes.Equal(sa, sb)
+	}
+	if ka, ok := a.(interface{ Equal(crypto.PrivateKey) bool }); ok {
+		return ka.Equal(b)
+	}
+	if ka, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
+		return ka.Equal(b)
+	}
+	return false
+}
+
+// isRedundantTopEncryptedKey reports whether a General JWE's top-level
+// encrypted_key is a string equal to recipients[0].encrypted_key.
+func isRedundantTopEncryptedKey(raw map[string]any) bool {
+	top, ok := raw["encrypted_key"].(string)
+	if !ok {
+		return false
+	}
+	recipients, ok := raw["recipients"].([]any)
+	if !ok || len(recipients) == 0 {
+		return false
+	}
+	first, ok := recipients[0].(map[string]any)
+	if !ok {
+		return false
+	}
+	key, ok := first["encrypted_key"].(string)
+	return ok && key == top
+}
+
 // parseJSONJWE strictly decodes a Flattened or General JWE JSON Serialization
 // object (RFC 7516 §7.2) and validates it with go-jose's ParseEncryptedJSON.
 func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption, map[string]any, *jweJSONSerialization, error) {
@@ -247,6 +301,13 @@ func parseJSONJWE(tokenStr string, raw map[string]any) (*jose.JSONWebEncryption,
 	_, hasTopEncKey := raw["encrypted_key"]
 	if hasRecipients && hasTopHeader {
 		return nil, nil, nil, errors.New(`parsing JWE JSON: cannot combine "recipients" with top-level "header"`)
+	}
+	// go-jose ignores a top-level encrypted_key whenever recipients is present,
+	// so one that says something else is a hidden, unused member and is
+	// refused. A copy of the first recipient's key is allowed: go-jose's own
+	// FullSerialize writes exactly that into every General JWE it produces.
+	if hasRecipients && hasTopEncKey && !isRedundantTopEncryptedKey(raw) {
+		return nil, nil, nil, errors.New(`parsing JWE JSON: cannot combine "recipients" with a top-level "encrypted_key" that differs from the first recipient's`)
 	}
 
 	jwe, err := jose.ParseEncryptedJSON(tokenStr, allKeyAlgorithms, allContentEncryptions)
@@ -429,8 +490,10 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 		return plaintext, 0, nil
 	}
 
-	var firstLoadErr, firstDecryptErr error
-	anyLoaded := false
+	// Every recipient's kid is checked before anything is decrypted, so a
+	// malformed one fails the token wherever it sits: checked lazily, it was
+	// skipped whenever an earlier recipient's key decrypted.
+	selectors := make([]keySelector, len(meta.recipients))
 	for i := range meta.recipients {
 		hdr := jweRecipientHeader(protected, meta, i)
 		kid, err := headerKID(hdr)
@@ -438,7 +501,22 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 			return nil, -1, err
 		}
 		alg, _ := hdr["alg"].(string)
-		key, err := loadKeyForToken(keyStr, keySelector{kid: kid, use: "enc", alg: alg})
+		selectors[i] = keySelector{kid: kid, use: "enc", alg: alg}
+	}
+
+	// DecryptMulti tries a key against every recipient, so each distinct key
+	// is tried once. Retrying it per recipient made a wrong key cost N² key
+	// unwraps — PBES2 ones included — instead of N.
+	var firstLoadErr, firstDecryptErr error
+	anyLoaded := false
+	seen := map[keySelector]bool{}
+	var tried []any
+	for _, sel := range selectors {
+		if seen[sel] {
+			continue
+		}
+		seen[sel] = true
+		key, err := loadKeyForToken(keyStr, sel)
 		if err != nil {
 			if firstLoadErr == nil {
 				firstLoadErr = err
@@ -446,6 +524,10 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 			continue
 		}
 		anyLoaded = true
+		if slices.ContainsFunc(tried, func(k any) bool { return sameKey(k, key) }) {
+			continue
+		}
+		tried = append(tried, key)
 		idx, _, plaintext, err := jwe.DecryptMulti(key)
 		if err == nil {
 			return plaintext, idx, nil
@@ -514,6 +596,10 @@ func parseRawCompactJWS(tokenStr string) (*parsedJWT, bool) {
 		return nil, false
 	}
 	if typ, ok := header["typ"].(string); ok && strings.EqualFold(typ, "jwt") {
+		return nil, false
+	}
+	// parseUnverifiedJWT, which runs first, reports why.
+	if checkJWSHeaderExtensions(header) != nil {
 		return nil, false
 	}
 
