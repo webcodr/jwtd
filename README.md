@@ -17,6 +17,7 @@ A CLI tool that decodes and pretty-prints JSON Web Tokens (JWTs) and JSON Web En
 - Algorithm pinning with `--alg` to require an exact JWS/JWE `alg` header
 - Quiet mode (`-q`/`--quiet`) to suppress stdout and check status via exit code alone
 - Section and claim extraction with `--header`, `--payload`, and `--claim <name>` for shell pipelines, printing nothing to stdout when a requested check fails
+- Token diffing with `jwtd diff <tokenA> <tokenB>` to compare headers, claims (with human-readable timestamp deltas), nested tokens, and signatures, with `--all`, `--exit-code`, `--json`, and `--key`/`--verify-key` support
 - Nested token detection: JWT-inside-JWE and JWE-inside-JWE are decoded recursively
 - `JWTD_KEY` environment variable for default key configuration
 - Syntax-highlighted JSON output with a consistent color scheme
@@ -353,6 +354,23 @@ jwtd --payload eyJhbGciOiJIUzI1NiIs...
 A string claim prints bare (like `jq -r`, escaped for the terminal) and any other value as compact JSON. `--header` and `--payload` print formatted JSON. Under `--json` every value is JSON-encoded on one line. Timestamps stay as their raw numeric values. `--claim` takes a top-level claim name literally, so a name containing dots (such as a URI) is not read as a path. A missing claim is an error.
 
 Every requested check still runs: `--key`, the claim flags, and `--alg`. **If a check fails, nothing is printed to stdout.** The failing verdict goes to stderr and the exit status is nonzero, so a script that captures the output never receives a value that failed a check it asked for. For a JWE, `--header` needs no key, while `--payload` and `--claim` need `--key` to decrypt. A key that is given is always used, so a wrong key fails `--header` too instead of printing a header it could not authenticate. For a token nested inside a JWE, `--payload` and `--claim` read the innermost token, and an invalid signature at any depth withholds the value.
+
+### Diff two tokens
+
+Compare two tokens semantically with `jwtd diff`:
+
+```sh
+jwtd diff "$OLD_TOKEN" "$NEW_TOKEN"
+jwtd diff --all "$OLD_TOKEN" "$NEW_TOKEN"                  # include unchanged fields
+jwtd diff --exit-code "$OLD_TOKEN" "$NEW_TOKEN"            # exit 1 when tokens differ
+jwtd diff --json "$OLD_TOKEN" "$NEW_TOKEN"                 # machine-readable JSON diff
+jwtd diff --key jwks.json "$OLD_TOKEN" "$NEW_TOKEN"        # decrypt JWEs and verify signatures
+echo "$OLD_TOKEN" | jwtd diff - "$NEW_TOKEN"               # read one token from stdin
+```
+
+Header and payload objects are compared recursively, showing only added (`+`), removed (`-`), and changed (`~`) fields by default (`--all`/`-a` includes unchanged fields). Timestamp claims (`iat`, `exp`, `nbf`, `auth_time`, `updated_at`) render in UTC by default (or `--local`/`--tz`) with human-readable signed deltas such as `(+1h)` or `(-15m)`; `--json` keeps raw numeric values alongside `deltaSeconds`.
+
+`--key` and `--verify-key` (and `JWTD_KEY`/`JWTD_VERIFY_KEY`) apply to both tokens, so JWK Sets verify tokens across `kid` rotations and encrypted/nested tokens are decrypted before diffing. Undecrypted JWEs with distinct ciphertexts are always reported as different rather than assumed equal. Like `git diff`, `jwtd diff` exits `0` on a valid diff unless `--exit-code` is passed (exiting `1` when tokens differ) or a signature check fails (exiting `1`).
 
 ### Color
 

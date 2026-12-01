@@ -73,11 +73,35 @@ func newRootCommand() *cobra.Command {
 	rootCmd.Flags().Bool("payload", false, "print only the payload (for a JWE, the innermost one: a nested token's claims or the decrypted plaintext)")
 	rootCmd.Flags().String("claim", "", "print only the value of this top-level claim; strings are printed bare (nothing is printed if a requested check fails)")
 	rootCmd.MarkFlagsMutuallyExclusive("header", "payload", "claim")
+	rootCmd.AddCommand(newDiffCommand())
 	return rootCmd
 }
 
+func newDiffCommand() *cobra.Command {
+	diffCmd := &cobra.Command{
+		Use:           "diff <tokenA> <tokenB>",
+		Short:         "Compare two JWTs or JWEs",
+		Long:          "Compare two JWT or JWE tokens semantically by header, payload, and signature, including human-readable timestamp deltas. Pass '-' for either argument to read that token from stdin.",
+		Args:          cobra.ExactArgs(2),
+		RunE:          runDiff,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+
+	diffCmd.Flags().StringP("key", "k", "", "key for JWE decryption or JWS signature verification: a PEM/DER/JWK file or inline base64, hmac:<file> for a symmetric secret file, or raw:<secret> for a literal one (inline values are visible to other local users in the process list, so prefer a file or JWTD_KEY)")
+	diffCmd.Flags().String("verify-key", "", "key for JWS signature verification, top level or nested inside a JWE; defaults to --key (same formats as --key; prefer a file or JWTD_VERIFY_KEY)")
+	diffCmd.Flags().BoolP("all", "a", false, "show unchanged fields alongside differences")
+	diffCmd.Flags().Bool("exit-code", false, "exit with status 1 if the tokens differ")
+	diffCmd.Flags().Bool("json", false, "emit machine-readable JSON instead of colorized diff output")
+	diffCmd.Flags().String("color", "auto", "colorize output: auto (color only on a TTY), always, or never")
+	diffCmd.Flags().BoolP("quiet", "q", false, "suppress standard output and only report status via exit code")
+	diffCmd.Flags().Bool("local", false, "display formatted timestamps in the local timezone instead of UTC")
+	diffCmd.Flags().String("tz", "", "display formatted timestamps in an IANA timezone (e.g. Europe/Berlin, America/New_York)")
+	return diffCmd
+}
+
 func printExecutionError(w io.Writer, err error) error {
-	if errors.Is(err, errInvalidSignature) || errors.Is(err, errInvalidClaims) {
+	if errors.Is(err, errInvalidSignature) || errors.Is(err, errInvalidClaims) || errors.Is(err, errTokensDiffer) {
 		return nil
 	}
 	_, writeErr := fmt.Fprintf(w, "Error: %v\n", err)
@@ -210,6 +234,120 @@ func run(cmd *cobra.Command, args []string) error {
 	return decodeLayerHuman(w, l, checks)
 }
 
+func runDiff(cmd *cobra.Command, args []string) error {
+	jsonOut, _ := cmd.Flags().GetBool("json")
+	colorMode, _ := cmd.Flags().GetString("color")
+	if err := applyColorMode(colorMode, jsonOut); err != nil {
+		return err
+	}
+
+	quiet, _ := cmd.Flags().GetBool("quiet")
+	showAll, _ := cmd.Flags().GetBool("all")
+	exitCode, _ := cmd.Flags().GetBool("exit-code")
+	localTZ, _ := cmd.Flags().GetBool("local")
+	tzName, _ := cmd.Flags().GetString("tz")
+
+	if v, _ := cmd.Flags().GetString("verify-key"); cmd.Flags().Changed("verify-key") && v == "" {
+		return errors.New("--verify-key requires a key")
+	}
+
+	loc, err := resolveDisplayLocation(localTZ, tzName)
+	if err != nil {
+		return err
+	}
+
+	prevLoc := displayLocation
+	displayLocation = loc
+	defer func() { displayLocation = prevLoc }()
+
+	tokenA, tokenB, err := readDiffTokens(args)
+	if err != nil {
+		return err
+	}
+
+	decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
+	verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
+	keys := tokenKeys{decrypt: decryptKey, verify: verifyKey}
+
+	layerA, err := openToken(tokenA, keys)
+	if err != nil {
+		return fmt.Errorf("token A: %w", err)
+	}
+	layerB, err := openToken(tokenB, keys)
+	if err != nil {
+		return fmt.Errorf("token B: %w", err)
+	}
+
+	if err := checkVerifyKeyUsedForDiff(cmd.ErrOrStderr(), layerA, layerB, keys, verifyFromFlag); err != nil {
+		return err
+	}
+	printVerificationNotesFor(cmd.ErrOrStderr(), "token A: ", layerA, keys)
+	printVerificationNotesFor(cmd.ErrOrStderr(), "token B: ", layerB, keys)
+
+	d := diffLayers(layerA, layerB)
+	w := cmd.OutOrStdout()
+	if quiet {
+		w = io.Discard
+	}
+	opts := diffRenderOpts{showAll: showAll, exitCode: exitCode}
+	if jsonOut {
+		return renderDiffJSON(w, layerA, layerB, d, opts)
+	}
+	return renderDiffHuman(w, layerA, layerB, d, opts)
+}
+
+func readDiffTokens(args []string) (string, string, error) {
+	if args[0] == "-" && args[1] == "-" {
+		return "", "", errors.New("at most one token may be read from stdin")
+	}
+	tokenA, err := readDiffToken(args[0], "A")
+	if err != nil {
+		return "", "", err
+	}
+	tokenB, err := readDiffToken(args[1], "B")
+	if err != nil {
+		return "", "", err
+	}
+	return tokenA, tokenB, nil
+}
+
+func readDiffToken(arg, label string) (string, error) {
+	if arg == "-" {
+		stat, err := os.Stdin.Stat()
+		if err == nil && stat != nil && (stat.Mode()&os.ModeCharDevice) == 0 {
+			tok, err := readStdinToken()
+			if err != nil {
+				return "", fmt.Errorf("token %s: %w", label, err)
+			}
+			return tok, nil
+		}
+		tok, err := readInteractive()
+		if err != nil {
+			return "", fmt.Errorf("token %s: %w", label, err)
+		}
+		return tok, nil
+	}
+	tok := sanitizeToken(arg)
+	if tok == "" {
+		return "", fmt.Errorf("token %s: %w", label, errNoToken)
+	}
+	return tok, nil
+}
+
+func checkVerifyKeyUsedForDiff(errw io.Writer, a, b *tokenLayer, keys tokenKeys, fromFlag bool) error {
+	if keys.verify == "" || a.hasJWS() || b.hasJWS() {
+		return nil
+	}
+	if !fromFlag {
+		_, _ = fmt.Fprintln(errw, "Note: JWTD_VERIFY_KEY was set but no JWS signature was reached; it was not used.")
+		return nil
+	}
+	if (a.jwe != nil || b.jwe != nil) && keys.decrypt == "" {
+		return fmt.Errorf("%w (pass --key to decrypt the JWE first)", errVerifyKeyUnused)
+	}
+	return errVerifyKeyUnused
+}
+
 // resolveKeyArg reads a key flag, falling back to its environment variable, and
 // narrates on stderr how a value that is not a key file was read. It reports
 // whether the value came from the flag.
@@ -258,15 +396,19 @@ func checkVerifyKeyUsed(errw io.Writer, l *tokenLayer, keys tokenKeys, fromFlag 
 // Neither is visible in --json or extraction output otherwise, and both have
 // the same fix.
 func printVerificationNotes(errw io.Writer, l *tokenLayer, keys tokenKeys) {
+	printVerificationNotesFor(errw, "", l, keys)
+}
+
+func printVerificationNotesFor(errw io.Writer, prefix string, l *tokenLayer, keys tokenKeys) {
 	if keys.verify != "" {
 		return
 	}
 	for layer := l.nested; layer != nil; layer = layer.nested {
 		switch {
 		case layer.sigSkipped != "":
-			_, _ = fmt.Fprintf(errw, "Note: --key could not be used to verify the nested JWS (%s); its signature was not checked. Pass --verify-key with the issuer's key.\n", layer.sigSkipped)
+			_, _ = fmt.Fprintf(errw, "Note: %s--key could not be used to verify the nested JWS (%s); its signature was not checked. Pass --verify-key with the issuer's key.\n", prefix, layer.sigSkipped)
 		case layer.sig != nil && !layer.sig.valid:
-			_, _ = fmt.Fprintln(errw, "Note: the nested JWS was checked with the decryption key (--key), which verifies it only if that same key signed it. If the issuer signed with its own key, pass --verify-key with the issuer's key.")
+			_, _ = fmt.Fprintf(errw, "Note: %sthe nested JWS was checked with the decryption key (--key), which verifies it only if that same key signed it. If the issuer signed with its own key, pass --verify-key with the issuer's key.\n", prefix)
 		}
 	}
 }
@@ -443,23 +585,27 @@ func readToken(args []string) (string, error) {
 	// dereferencing nil.
 	stat, err := os.Stdin.Stat()
 	if err == nil && stat != nil && (stat.Mode()&os.ModeCharDevice) == 0 {
-		// One byte past the limit is read so exceeding it is detected rather
-		// than silently truncating the token.
-		data, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinTokenBytes+1))
-		if err != nil {
-			return "", fmt.Errorf("reading stdin: %w", err)
-		}
-		if len(data) > maxStdinTokenBytes {
-			return "", fmt.Errorf("reading stdin: input exceeds the %d byte limit", maxStdinTokenBytes)
-		}
-		token := sanitizeToken(string(data))
-		if token == "" {
-			return "", errNoToken
-		}
-		return token, nil
+		return readStdinToken()
 	}
 
 	return readInteractive()
+}
+
+func readStdinToken() (string, error) {
+	// One byte past the limit is read so exceeding it is detected rather
+	// than silently truncating the token.
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinTokenBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("reading stdin: %w", err)
+	}
+	if len(data) > maxStdinTokenBytes {
+		return "", fmt.Errorf("reading stdin: input exceeds the %d byte limit", maxStdinTokenBytes)
+	}
+	token := sanitizeToken(string(data))
+	if token == "" {
+		return "", errNoToken
+	}
+	return token, nil
 }
 
 // sanitizeToken strips an optional HTTP "Authorization:" header name,

@@ -19,7 +19,7 @@ them by number.
 | 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
 | 8 | Native OpenSSH public key support | Implemented in 5.10.0 |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
-| 10 | Token diffing | Open |
+| 10 | Token diffing | Implemented (unreleased) |
 | 11 | SD-JWT (RFC 9901) | Open |
 | 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
 | 13 | JWS / JWE JSON Serialization | Open |
@@ -140,6 +140,22 @@ shell pipelines (`sub=$(jwtd -k pub.pem --claim sub "$TOKEN")`). Formatting:
 Every requested check still runs, and **if one fails, nothing is printed to
 stdout**: the verdict goes to stderr and the exit status is nonzero.
 
+### 10. Token diffing (`jwtd diff <tokenA> <tokenB>`)
+
+Implemented, unreleased — `diff.go` (`diffLayers`, `diffMaps`, `renderDiffHuman`, `renderDiffJSON`), `main.go` (`newDiffCommand`, `runDiff`)
+
+Compares two JWTs or JWEs semantically by header, payload, nested layers, and
+signature, showing only changes by default (`--all` includes unchanged fields)
+and human-readable timestamp deltas (`+1h`, `-15m`, etc.) on `iat`, `exp`,
+`nbf`, `auth_time`, and `updated_at`.
+
+- Supports `--key`/`--verify-key` (and `JWTD_KEY`/`JWTD_VERIFY_KEY`) for JWE
+  decryption and signature verification across both tokens (including JWK Set
+  `kid` rotation), `-` to read one token from stdin, `--json` (with exact
+  numbers and `deltaSeconds`), `--local`/`--tz`, `--color`, and `-q`/`--quiet`.
+- Exits `0` on a valid diff by default, or `1` with `--exit-code` when tokens
+  differ (and `1` when any signature verification fails).
+
 ### 12. Inspect embedded `x5c` certificate chains
 
 Shipped in 5.10.0 — `certs.go` (`summarizeX5C`), `output.go` (`printCertificates`), `jsonout.go` (`certificatesJSON`)
@@ -157,15 +173,6 @@ against the leaf. Under `--json` the chain appears as `certificates`.
 ---
 
 ## Deeper token inspection & modern standards (medium–larger effort)
-
-### 10. Token diffing (`jwtd diff <tokenA> <tokenB>`)
-
-New subcommand
-
-Compare two tokens side by side or as a unified colored diff of header and
-payload claims — useful when comparing before/after token refreshes, staging
-vs. production tokens, or two users' roles/scopes — including human-readable
-timestamp deltas.
 
 ### 11. SD-JWT (Selective Disclosure JWT, RFC 9901)
 
