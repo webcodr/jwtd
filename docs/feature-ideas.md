@@ -19,11 +19,11 @@ them by number.
 | 7 | Separate decryption and verification keys for nested tokens | Implemented in 5.9.0 |
 | 8 | Native OpenSSH public key support | Implemented in 5.10.0 |
 | 9 | Section and claim extraction | Implemented in 5.9.0 |
-| 10 | Token diffing | Implemented (unreleased) |
-| 11 | SD-JWT (RFC 9901) | Implemented (unreleased) |
+| 10 | Token diffing | Implemented in 5.11.0 |
+| 11 | SD-JWT (RFC 9901) | Implemented in 5.11.0 |
 | 12 | Inspect embedded `x5c` certificate chains | Implemented in 5.10.0 |
-| 13 | JWS / JWE JSON Serialization | Implemented (unreleased) |
-| 14 | Batch / stream and looping interactive mode | Implemented (unreleased) |
+| 13 | JWS / JWE JSON Serialization | Implemented in 5.11.0 |
+| 14 | Batch / stream and looping interactive mode | Implemented in 5.11.0 |
 | 15 | Security lint / audit mode | Open (product decision) |
 | 16 | Token creation and re-signing | Open (product decision) |
 
@@ -142,7 +142,7 @@ stdout**: the verdict goes to stderr and the exit status is nonzero.
 
 ### 10. Token diffing (`jwtd diff <tokenA> <tokenB>`)
 
-Implemented, unreleased — `diff.go` (`diffLayers`, `diffMaps`, `renderDiffHuman`, `renderDiffJSON`), `main.go` (`newDiffCommand`, `runDiff`)
+Shipped in 5.11.0 — `diff.go` (`diffLayers`, `diffMaps`, `renderDiffHuman`, `renderDiffJSON`), `main.go` (`newDiffCommand`, `runDiff`)
 
 Compares two JWTs or JWEs semantically by header, payload, nested layers, and
 signature, showing only changes by default (`--all` includes unchanged fields)
@@ -158,7 +158,7 @@ and human-readable timestamp deltas (`+1h`, `-15m`, etc.) on `iat`, `exp`,
 
 ### 11. SD-JWT (Selective Disclosure JWT, RFC 9901)
 
-Implemented, unreleased — `sdjwt.go` (`parseSDJWT`, `verifyKeyBindingSignature`, `renderSDJWTHuman`, `buildSDJWTJSON`), `layers.go` (`openSDJWT`)
+Shipped in 5.11.0 — `sdjwt.go` (`parseSDJWT`, `verifyKeyBindingSignature`, `renderSDJWTHuman`, `buildSDJWTJSON`), `layers.go` (`openSDJWT`)
 
 Decodes tilde-separated RFC 9901 SD-JWTs (`<issuer-jwt>~<disclosure1>~...~<kb-jwt>`),
 verifies `_sd` and array `{"...": "<digest>"}` bindings recursively (`sha-256`,
@@ -192,7 +192,7 @@ against the leaf. Under `--json` the chain appears as `certificates`.
 
 ### 13. JWS / JWE JSON Serialization (RFC 7515 / RFC 7516)
 
-Implemented, unreleased — `jsonser.go` (`parseJSONSerialization`, `parseJSONJWS`, `parseJSONJWE`, `decryptJSONJWE`, `parseRawCompactJWS`), `layers.go` (`openJSONJWS`, `openJSONJWE`), `main.go` (`sanitizeToken`, `verifySigningInput`)
+Shipped in 5.11.0 — `jsonser.go` (`parseJSONSerialization`, `parseJSONJWS`, `parseJSONJWE`, `decryptJSONJWE`, `parseRawCompactJWS`), `layers.go` (`openJSONJWS`, `openJSONJWE`), `main.go` (`sanitizeToken`, `verifySigningInput`)
 
 Supports Flattened and General JSON Serialization for both JWS (including
 multi-signature envelopes with per-signature verification) and JWE (including
@@ -207,7 +207,7 @@ headers, and AAD), as well as raw non-JSON JWS payloads permitted by RFC 7515.
 
 ### 14. Batch / stream and looping interactive mode
 
-Implemented, unreleased — `stream.go` (`runStream`, `readBoundedLine`, `runInteractiveLoop`, `processToken`), `main.go` (`--stream`), `jsonout.go` (`decodeLayerNDJSON`)
+Shipped in 5.11.0 — `stream.go` (`runStream`, `readBoundedLine`, `runInteractiveLoop`, `processToken`), `main.go` (`--stream`), `jsonout.go` (`decodeLayerNDJSON`)
 
 - **`--stream` over piped stdin**: reads newline-delimited tokens (skipping
   blank lines, stripping `Authorization: Bearer ` and quotes per line, bounded
