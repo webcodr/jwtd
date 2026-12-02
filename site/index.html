@@ -339,8 +339,8 @@
             <div>
               <h3>Decrypt JWEs</h3>
               <p>
-                Inspect protected headers and decrypt compact JWEs with the
-                appropriate key.
+                Inspect headers and decrypt JWEs with the appropriate key, in
+                compact form or JSON Serialization, multi-recipient included.
               </p>
             </div>
           </article>
@@ -396,6 +396,51 @@
                 Read an <code>x5c</code> chain as subject, issuer, validity,
                 key, SANs, and SHA-256 thumbprint, with <code>x5t#S256</code>
                 checked against the leaf.
+              </p>
+            </div>
+          </article>
+          <article>
+            <span>10</span>
+            <div>
+              <h3>Compare two tokens</h3>
+              <p>
+                Diff headers and claims field by field with
+                <code>jwtd diff</code>, with signed deltas between timestamps,
+                and fail a script on any difference with
+                <code>--exit-code</code>.
+              </p>
+            </div>
+          </article>
+          <article>
+            <span>11</span>
+            <div>
+              <h3>Decode SD-JWTs</h3>
+              <p>
+                Check every Selective Disclosure JWT disclosure against its
+                digest, merge the disclosed claims into the payload, and verify
+                an attached Key Binding JWT.
+              </p>
+            </div>
+          </article>
+          <article>
+            <span>12</span>
+            <div>
+              <h3>Read JSON Serialization</h3>
+              <p>
+                Decode Flattened and General JWS and JWE JSON Serialization,
+                verifying every signature of a multi-signature token on its
+                own.
+              </p>
+            </div>
+          </article>
+          <article>
+            <span>13</span>
+            <div>
+              <h3>Process token streams</h3>
+              <p>
+                Decode, verify, or extract from one token per line with
+                <code>--stream</code>, as text or NDJSON, continuing past bad
+                lines and naming the line of each failure.
               </p>
             </div>
           </article>
@@ -1481,6 +1526,167 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               </div>
             </div>
           </article>
+          <article>
+            <div class="usage-number">16</div>
+            <div class="usage-copy">
+              <h3>Diff two tokens</h3>
+              <p>
+                <code>jwtd diff</code> shows only what changed: added, removed,
+                and changed header and payload fields, with signed deltas such
+                as <code>(+1h)</code> between timestamps. Keys apply to both
+                tokens, so a JWK Set verifies across <code>kid</code>
+                rotations and encrypted tokens are compared decrypted.
+                <code>--exit-code</code> exits 1 when they differ, and
+                <code>--json</code> emits the diff as data.
+              </p>
+            </div>
+            <div class="usage-commands">
+              <div class="command-block">
+                <p>Compare two tokens</p>
+                <pre tabindex="0"><code id="diff-command">jwtd diff --key jwks.json "$OLD_TOKEN" "$NEW_TOKEN"</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="diff-command"
+                    aria-label="Copy token diff command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+              <div class="command-block">
+                <p>Fail when tokens differ</p>
+                <pre tabindex="0"><code id="diff-exit-command">jwtd diff --exit-code "$OLD_TOKEN" "$NEW_TOKEN"</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="diff-exit-command"
+                    aria-label="Copy token diff exit-code command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+            </div>
+          </article>
+          <article>
+            <div class="usage-number">17</div>
+            <div class="usage-copy">
+              <h3>Decode an SD-JWT</h3>
+              <p>
+                Selective Disclosure JWTs (RFC 9901) are detected
+                automatically. Every disclosure is checked against its digest
+                and merged into the payload, and a tampered or unreferenced one
+                exits nonzero. A Key Binding JWT's signature is verified against
+                its <code>cnf</code> key only once the issuer signature verified
+                against your key. Claim checks and <code>--claim</code> read the
+                disclosed claims.
+              </p>
+            </div>
+            <div class="command-block">
+              <pre tabindex="0"><code id="sd-jwt-command">jwtd --key /path/to/issuer-public-key.pem --claim given_name "$SD_JWT"</code></pre>
+              <div class="command-actions">
+                <button
+                  type="button"
+                  data-copy-target="sd-jwt-command"
+                  aria-label="Copy SD-JWT claim extraction command"
+                >
+                  Copy</button
+                ><span
+                  class="copy-feedback"
+                  data-copy-feedback
+                  aria-live="polite"
+                ></span>
+              </div>
+            </div>
+          </article>
+          <article>
+            <div class="usage-number">18</div>
+            <div class="usage-copy">
+              <h3>Read JSON Serialization</h3>
+              <p>
+                Flattened and General JWS and JWE JSON Serialization are
+                detected alongside compact tokens, and pretty-printed JSON can
+                be piped in as is. Every signature of a multi-signature JWS is
+                checked on its own; one your key does not apply to is reported
+                as not checked. A multi-recipient JWE is decrypted using each
+                recipient's <code>kid</code>.
+              </p>
+            </div>
+            <div class="command-block">
+              <pre tabindex="0"><code id="json-serialization-command">jwtd --key jwks.json &lt; general-jws.json</code></pre>
+              <div class="command-actions">
+                <button
+                  type="button"
+                  data-copy-target="json-serialization-command"
+                  aria-label="Copy JSON Serialization command"
+                >
+                  Copy</button
+                ><span
+                  class="copy-feedback"
+                  data-copy-feedback
+                  aria-live="polite"
+                ></span>
+              </div>
+            </div>
+          </article>
+          <article>
+            <div class="usage-number">19</div>
+            <div class="usage-copy">
+              <h3>Process a stream of tokens</h3>
+              <p>
+                <code>--stream</code> reads one token per line from stdin, as
+                text separated by <code>---</code> or as NDJSON with
+                <code>--json</code>. It continues past bad lines, names the line
+                of every failure, and exits nonzero at the end if any token
+                failed. On a terminal it prompts in a loop instead.
+              </p>
+            </div>
+            <div class="usage-commands">
+              <div class="command-block">
+                <p>Extract one claim per token</p>
+                <pre tabindex="0"><code id="stream-command">cat tokens.txt | jwtd --stream --key /path/to/public-key.pem --claim sub</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="stream-command"
+                    aria-label="Copy stream claim extraction command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+              <div class="command-block">
+                <p>One JSON object per line</p>
+                <pre tabindex="0"><code id="stream-json-command">cat tokens.txt | jwtd --stream --json | jq -c '.payload.sub'</code></pre>
+                <div class="command-actions">
+                  <button
+                    type="button"
+                    data-copy-target="stream-json-command"
+                    aria-label="Copy stream NDJSON command"
+                  >
+                    Copy</button
+                  ><span
+                    class="copy-feedback"
+                    data-copy-feedback
+                    aria-live="polite"
+                  ></span>
+                </div>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -1781,6 +1987,20 @@ jwtd eyJhbGciOiJSUzI1NiIs...</code></pre>
               key you pass with <code>--key</code> or
               <code>--verify-key</code>. The chain is not validated against a
               trust store either.
+            </p>
+          </details>
+          <details>
+            <summary><h3>How does jwtd check an SD-JWT?</h3></summary>
+            <p>
+              Every disclosure is hashed with the token's
+              <code>_sd_alg</code> and matched against a digest in the signed
+              payload; a disclosure that is tampered with, duplicated, or not
+              referenced fails the token. The holder's Key Binding JWT is
+              checked for its type, an asymmetric algorithm, its required
+              claims, and an <code>sd_hash</code> over the presentation. Its
+              signature is verified against the <code>cnf</code> key only after
+              the issuer signature verified against the key you pass: until
+              then, that key is just a value the token carries.
             </p>
           </details>
           <details>

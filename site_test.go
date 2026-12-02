@@ -234,6 +234,18 @@ func TestWebsiteCopyContract(t *testing.T) {
 		"single claim faq":       `<summary><h3>Can I print just one claim?</h3></summary>`,
 		"external jwks workflow": `jwtd --key &lt;(curl -fsSL https://issuer.example/.well-known/jwks.json)`,
 		"no key fetching faq":    `It never fetches keys either`,
+		"diff capability":        `<h3>Compare two tokens</h3>`,
+		"diff workflow":          `jwtd diff --key jwks.json "$OLD_TOKEN" "$NEW_TOKEN"`,
+		"diff exit code":         `jwtd diff --exit-code "$OLD_TOKEN" "$NEW_TOKEN"`,
+		"sd-jwt capability":      `<h3>Decode SD-JWTs</h3>`,
+		"sd-jwt workflow":        `jwtd --key /path/to/issuer-public-key.pem --claim given_name "$SD_JWT"`,
+		"sd-jwt faq":             `<summary><h3>How does jwtd check an SD-JWT?</h3></summary>`,
+		"sd-jwt cnf trust":       `only after the issuer signature verified against the key you pass`,
+		"json ser capability":    `<h3>Read JSON Serialization</h3>`,
+		"json ser workflow":      `jwtd --key jwks.json &lt; general-jws.json`,
+		"stream capability":      `<h3>Process token streams</h3>`,
+		"stream workflow":        `cat tokens.txt | jwtd --stream --key /path/to/public-key.pem --claim sub`,
+		"stream ndjson":          `cat tokens.txt | jwtd --stream --json | jq -c '.payload.sub'`,
 	} {
 		if !strings.Contains(normalizedIndex, normalizeMarkup(required)) {
 			t.Errorf("site/index.html is missing refined %s %q", label, required)
