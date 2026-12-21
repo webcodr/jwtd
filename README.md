@@ -214,7 +214,7 @@ A token that is signed by an issuer and then encrypted to you (an encrypted OIDC
 jwtd --key /path/to/private-key.pem --verify-key /path/to/issuer-public-key.pem eyJhbGciOiJSU0EtT0FF...
 ```
 
-`--key` decrypts every JWE layer, and `--verify-key` verifies every JWS layer, at the top level or nested. Without `--verify-key`, `--key` is offered for verification too, which is right when one key serves every layer. When the issuer signed with a different key than the one that decrypts — the normal case for an encrypted ID token — offering the recipient key to the inner signature reports `Signature: INVALID` (or, if the key cannot be used for it at all, leaves the signature unchecked), and a note on stderr says to pass `--verify-key`. A `--verify-key` flag is never skipped: if it cannot be used on a nested signature, that is an error, and if the token holds no signature at all, the command fails instead of passing a check that never ran. An empty `--verify-key` is rejected. A `JWTD_VERIFY_KEY` that meets no signature is standing configuration rather than a request about this token, so it only produces a note.
+`--key` decrypts every JWE layer, and `--verify-key` verifies every JWS layer, at the top level or nested. Without `--verify-key`, `--key` is offered for verification too, which is right when one key serves every layer. When the issuer signed with a different key than the one that decrypts — the normal case for an encrypted ID token — offering the recipient key to the inner signature reports `Signature: INVALID` (or, if the key cannot be used for it at all, leaves the signature unchecked), and a note on stderr says to pass `--verify-key`. A `--verify-key` flag is never skipped: if it cannot be used on a nested signature, that is an error, and if the token holds no signature at all, the command fails instead of passing a check that never ran. An empty `--key` or `--verify-key` is rejected. A `JWTD_VERIFY_KEY` that meets no signature is standing configuration rather than a request about this token, so it only produces a note.
 
 ### Verify a JWT signature
 
@@ -266,7 +266,7 @@ The `--key` flag accepts:
 - **PEM files**: RSA, EC, or Ed25519 keys (private or public), and X.509 certificates
 - **DER files**: PKCS#1, PKCS#8, SEC 1, or PKIX encoded keys, and X.509 certificates
 - **OpenSSH public keys**: `id_*.pub` files, `authorized_keys` lines, or RFC 4716 armor holding one Ed25519, RSA, or ECDSA key
-- **JWK files**: Single JSON Web Key or JWK Set (the entry matching the token's `kid` is used, disambiguated by `use` and `alg`; the first matching key when the token has no `kid`)
+- **JWK files**: Single JSON Web Key or JWK Set (the entry matching the token's `kid` is used, disambiguated by `use` and `alg`; the first matching key when the token has no `kid`). Entries of a set with a key type jwtd does not support are ignored, unless the token's `kid` names one, which is an error
 - **Base64 strings**: Base64 or base64url encoded key material (PEM, DER, certificate, JWK, or an SSH public key, including the bare base64 field of a `.pub` line)
 - **Symmetric key files**: `hmac:<file>` uses the file's bytes as a symmetric key
 - **Literal secrets**: `raw:<secret>` uses the text after the prefix as a symmetric key verbatim
@@ -284,6 +284,8 @@ jwtd --key ~/.ssh/id_ed25519.pub eyJhbGciOiJFZERTQSIs...
 `ssh-ed25519` verifies EdDSA, `ssh-rsa` verifies RS*/PS*, and `ecdsa-sha2-nistp256`/`384`/`521` verify ES256/ES384/ES512. One-line keys, `authorized_keys` entries with options, and RFC 4716 armor are all read. A file must hold exactly one key: SSH keys carry no `kid` to choose by, so a file with several keys (an `authorized_keys` file, or `https://github.com/<user>.keys`) is an error: pass a file holding only the key the token was signed with. DSA, security-key (`sk-`), and certificate entries are rejected, since they cannot verify a JWS. An OpenSSH private key (`~/.ssh/id_ed25519`) is refused with a pointer to its `.pub` file for verification, or to `ssh-keygen -p -m PEM` on a copy for decrypting a JWE with an RSA or ECDSA key. Pass an SSH key as a file path (or base64): a raw `ssh-ed25519 AAAA…` line given inline is refused with a hint to pass the `.pub` file. An SSH key is always loaded as a public key, never as a symmetric secret, so an HS256 token forged with a `.pub` file's bytes reports `Signature: INVALID`.
 
 Empty key material is rejected: the empty secret is known to everyone.
+
+A flag that requests a check is rejected when its value is empty (`--key`, `--verify-key`, `--aud`, `--iss`, `--sub`, `--alg`, `--at`), so an unset shell variable in a script is an error instead of a check that silently never ran.
 
 ```sh
 jwtd --key raw:my-hmac-secret eyJhbGciOiJIUzI1NiIs...
@@ -307,7 +309,7 @@ jwtd --key (curl -fsSL https://issuer.example/.well-known/jwks.json | psub) eyJh
 jwtd --key <(curl -fsSL "$(curl -fsSL https://issuer.example/.well-known/openid-configuration | jq -r .jwks_uri)") eyJhbGciOiJSUzI1NiIs...
 ```
 
-The JWK Set entry matching the token's `kid` is used, as with a local file. `--verify-key` takes the same form for a signed-then-encrypted token, and `JWTD_KEY=<(curl ...)` works too. On Windows, download the set to a file first: `curl.exe -fsSL https://issuer.example/.well-known/jwks.json -o jwks.json`, then pass `--key jwks.json`.
+The JWK Set entry matching the token's `kid` is used, as with a local file. A piped key is read once and reused for every signature, for both sides of `jwtd diff`, and for every token of `--stream`. `--verify-key` takes the same form for a signed-then-encrypted token, and `JWTD_KEY=<(curl ...)` works too. On Windows, download the set to a file first: `curl.exe -fsSL https://issuer.example/.well-known/jwks.json -o jwks.json`, then pass `--key jwks.json`.
 
 When a key argument is not an existing file, jwtd notes on stderr which reading it applied — literal secret or base64-decoded — so a value meant one way is never silently used another. Key files are the expected case and stay silent. The note goes to stderr, so piped stdout is unaffected.
 

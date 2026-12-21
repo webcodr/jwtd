@@ -391,12 +391,16 @@ func diffSDJWT(a, b *parsedSDJWT) *sdjwtDiff {
 }
 
 // jwsDiffHeaders returns the headers two JWS layers are compared by. A JWS
-// JSON Serialization with several signatures has a header per signature, and
-// the signed and unsigned parts of each are kept apart, so every entry is
-// compared rather than only the first.
+// JSON Serialization with several signatures has a header per signature, so
+// every entry is compared rather than only the first. The signed and unsigned
+// parts are kept apart there and whenever either token has an unprotected
+// header: the merged header would hide a parameter that moved out of the
+// signature's protection.
 func jwsDiffHeaders(a, b *tokenLayer) (map[string]any, map[string]any) {
-	multi := func(l *tokenLayer) bool { return l.jsonJWS != nil && len(l.jsonJWS.signatures) > 1 }
-	if !multi(a) && !multi(b) {
+	split := func(l *tokenLayer) bool {
+		return l.jsonJWS != nil && (len(l.jsonJWS.signatures) > 1 || len(l.jsonJWS.signatures[0].unprotected) > 0)
+	}
+	if !split(a) && !split(b) {
 		return tokenLayerHeader(a), tokenLayerHeader(b)
 	}
 	return perSignatureHeaders(a), perSignatureHeaders(b)
