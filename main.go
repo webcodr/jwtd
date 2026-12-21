@@ -139,10 +139,8 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	// An empty --verify-key (typically an unset shell variable) would fall back
-	// to --key silently, which is the one thing this flag exists to prevent.
-	if v, _ := cmd.Flags().GetString("verify-key"); cmd.Flags().Changed("verify-key") && v == "" {
-		return errors.New("--verify-key requires a key")
+	if err := rejectEmptyFlags(cmd, "key", "verify-key", "aud", "iss", "sub", "alg", "at"); err != nil {
+		return err
 	}
 
 	loc, err := resolveDisplayLocation(localTZ, tzName)
@@ -188,7 +186,7 @@ func run(cmd *cobra.Command, args []string) error {
 		decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
 		verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
 		opts := decodeOptions{
-			keys:           tokenKeys{decrypt: decryptKey, verify: verifyKey},
+			keys:           newTokenKeys(decryptKey, verifyKey),
 			verifyFromFlag: verifyFromFlag,
 			checks:         checks,
 			expectedAlg:    expectedAlg,
@@ -210,7 +208,7 @@ func run(cmd *cobra.Command, args []string) error {
 	decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
 	verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
 	opts := decodeOptions{
-		keys:           tokenKeys{decrypt: decryptKey, verify: verifyKey},
+		keys:           newTokenKeys(decryptKey, verifyKey),
 		verifyFromFlag: verifyFromFlag,
 		checks:         checks,
 		expectedAlg:    expectedAlg,
@@ -233,8 +231,8 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	localTZ, _ := cmd.Flags().GetBool("local")
 	tzName, _ := cmd.Flags().GetString("tz")
 
-	if v, _ := cmd.Flags().GetString("verify-key"); cmd.Flags().Changed("verify-key") && v == "" {
-		return errors.New("--verify-key requires a key")
+	if err := rejectEmptyFlags(cmd, "key", "verify-key"); err != nil {
+		return err
 	}
 
 	loc, err := resolveDisplayLocation(localTZ, tzName)
@@ -253,7 +251,7 @@ func runDiff(cmd *cobra.Command, args []string) error {
 
 	decryptKey, _ := resolveKeyArg(cmd, "key", "JWTD_KEY")
 	verifyKey, verifyFromFlag := resolveKeyArg(cmd, "verify-key", "JWTD_VERIFY_KEY")
-	keys := tokenKeys{decrypt: decryptKey, verify: verifyKey}
+	keys := newTokenKeys(decryptKey, verifyKey)
 
 	layerA, err := openToken(tokenA, keys)
 	if err != nil {
@@ -340,6 +338,25 @@ func checkVerifyKeyUsedForDiff(errw io.Writer, a, b *tokenLayer, keys tokenKeys,
 		return fmt.Errorf("%w (pass --key to decrypt the JWE first)", errVerifyKeyUnused)
 	}
 	return errVerifyKeyUnused
+}
+
+// rejectEmptyFlags fails when one of the named string flags was given with an
+// empty value, typically an unset shell variable. Everywhere else an empty value
+// means "flag not given", so the check the user asked for would silently not
+// run, or a key would silently come from somewhere else (the environment, or
+// --key for --verify-key). An empty environment variable stays "not set".
+func rejectEmptyFlags(cmd *cobra.Command, names ...string) error {
+	for _, name := range names {
+		if v, _ := cmd.Flags().GetString(name); v != "" || !cmd.Flags().Changed(name) {
+			continue
+		}
+		what := "value"
+		if name == "key" || name == "verify-key" {
+			what = "key"
+		}
+		return fmt.Errorf("--%s requires a %s", name, what)
+	}
+	return nil
 }
 
 // resolveKeyArg reads a key flag, falling back to its environment variable, and

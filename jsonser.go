@@ -519,11 +519,11 @@ func jweRecipientHeader(protected map[string]any, meta *jweJSONSerialization, id
 
 // decryptJSONJWE decrypts a Flattened or General JWE JSON Serialization token.
 // For a multi-recipient JWE, each recipient's effective kid/alg is used to
-// load a key from keyStr and tried with DecryptMulti until one succeeds.
-func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta *jweJSONSerialization, keyStr string) ([]byte, int, error) {
+// load a key from keys.decrypt and tried with DecryptMulti until one succeeds.
+func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta *jweJSONSerialization, keys tokenKeys) ([]byte, int, error) {
 	if len(meta.recipients) <= 1 {
 		hdr := jweRecipientHeader(protected, meta, 0)
-		plaintext, err := decryptJWE(jwe, hdr, keyStr)
+		plaintext, err := decryptJWE(jwe, hdr, keys)
 		if err != nil {
 			return nil, -1, err
 		}
@@ -556,7 +556,7 @@ func decryptJSONJWE(jwe *jose.JSONWebEncryption, protected map[string]any, meta 
 			continue
 		}
 		seen[sel] = true
-		key, err := loadKeyForToken(keyStr, sel)
+		key, err := loadKeyForToken(keys.files, keys.decrypt, sel)
 		if err != nil {
 			if firstLoadErr == nil {
 				firstLoadErr = err

@@ -31,13 +31,20 @@ var errKIDNotFound = errors.New("kid not found in JWK Set")
 // point the user at a workaround for a key that is deliberately refused.
 var errEmptyKey = errors.New("key is empty")
 
+// errUnusableJWK marks JWK material that was recognized but holds no key jwtd
+// can use: an unsupported key type or curve, or a malformed entry the token's
+// kid names. It is definitive like the others: the material is usually a
+// published key, so it must never be re-read as something else or reported with
+// the symmetric-secret hint.
+var errUnusableJWK = errors.New("JWK cannot be used")
+
 // finalKeyError reports whether a parse failure is a definitive verdict on the
-// key material rather than a reason to try the next reading. Both sentinels
-// mean the bytes were understood, so reinterpreting them can only pick a key
+// key material rather than a reason to try the next reading. Every sentinel
+// means the bytes were understood, so reinterpreting them can only pick a key
 // the user did not mean.
 func finalKeyError(err error) bool {
 	var sshErr *sshKeyError
-	return errors.Is(err, errKIDNotFound) || errors.Is(err, errEmptyKey) || errors.As(err, &sshErr)
+	return errors.Is(err, errKIDNotFound) || errors.Is(err, errEmptyKey) || errors.Is(err, errUnusableJWK) || errors.As(err, &sshErr)
 }
 
 // sshKeyError is an SSH public key jwtd recognized but cannot use: several keys
@@ -70,8 +77,39 @@ type keySelector struct {
 	alg string
 }
 
+// keyFiles remembers the outcome of every key file read during one run, so a
+// key source is read exactly once however many signatures, layers, tokens, or
+// diff sides use it. A key given by process substitution (--key <(curl ...)) is
+// a pipe, which is empty on a second read. Read errors are remembered too: a
+// key cannot be unusable for one signature and usable for the next.
+//
+// A nil *keyFiles reads the file every time.
+type keyFiles struct {
+	reads map[string]keyFileRead
+}
+
+type keyFileRead struct {
+	data []byte
+	err  error
+}
+
+func (f *keyFiles) readFile(path string) ([]byte, error) {
+	if f == nil {
+		return os.ReadFile(path)
+	}
+	if r, ok := f.reads[path]; ok {
+		return r.data, r.err
+	}
+	data, err := os.ReadFile(path)
+	if f.reads == nil {
+		f.reads = map[string]keyFileRead{}
+	}
+	f.reads[path] = keyFileRead{data: data, err: err}
+	return data, err
+}
+
 // loadKeyForToken resolves a key argument, selecting the entry that matches
-// sel when the material is a JWK Set.
+// sel when the material is a JWK Set. Key files are read through files.
 //
 // Symmetric secrets must be requested explicitly, with "raw:<secret>" for a
 // literal or "hmac:<file>" for a file of secret bytes. Everything else must
@@ -83,16 +121,16 @@ type keySelector struct {
 // public key is a published value, so anyone who knew its bytes could sign an
 // HS256 token that verified against it. Unparseable material is now an error,
 // so the failure direction is always closed no matter what format shows up.
-func loadKeyForToken(keyStr string, sel keySelector) (any, error) {
+func loadKeyForToken(files *keyFiles, keyStr string, sel keySelector) (any, error) {
 	// The precedence lives in classifyKeyArg and is applied here, so the
 	// reading the CLI reports is by construction the reading that happens.
 	switch classifyKeyArg(keyStr) {
 	case keySourceLiteral:
 		return symmetricKey([]byte(strings.TrimPrefix(keyStr, "raw:")))
 	case keySourceSecretFile:
-		return loadSymmetricKeyFile(strings.TrimPrefix(keyStr, "hmac:"))
+		return loadSymmetricKeyFile(files, strings.TrimPrefix(keyStr, "hmac:"))
 	case keySourceFile:
-		return loadKeyFile(keyStr, sel)
+		return loadKeyFile(files, keyStr, sel)
 	case keySourceBase64:
 		return loadInlineKey(keyStr, sel)
 	case keySourceDirectory:
@@ -108,8 +146,8 @@ func loadKeyForToken(keyStr string, sel keySelector) (any, error) {
 // loadSymmetricKeyFile reads an explicit hmac: secret file. Keeping the secret
 // bytes in a file rather than argv keeps them out of the process list, and
 // covers binary secrets that cannot be passed as text.
-func loadSymmetricKeyFile(path string) (any, error) {
-	data, err := os.ReadFile(path)
+func loadSymmetricKeyFile(files *keyFiles, path string) (any, error) {
+	data, err := files.readFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading symmetric key file %q: %w", path, err)
 	}
@@ -124,8 +162,8 @@ func loadSymmetricKeyFile(path string) (any, error) {
 // loadKeyFile parses structured key material from a file, falling back to
 // base64-decoding its contents so a text file holding encoded key material
 // means the same key as that material passed inline.
-func loadKeyFile(path string, sel keySelector) (any, error) {
-	data, err := os.ReadFile(path)
+func loadKeyFile(files *keyFiles, path string, sel keySelector) (any, error) {
+	data, err := files.readFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading key file %q: %w", path, err)
 	}
@@ -179,12 +217,26 @@ func loadInlineKey(keyStr string, sel keySelector) (any, error) {
 // own message: the matching .pub file, not hmac:, is the fix, and steering a
 // private key toward a symmetric secret is exactly the wrong advice. (SSH
 // public keys never reach here: they are parsed, or fail with a final
-// sshKeyError.)
+// sshKeyError.) JSON gets no symmetric hint either: it is most likely a JWK Set
+// or another published document, and following the hint would turn public bytes
+// into an HMAC secret anyone can sign with.
 func unsupportedKeyError(data []byte, subject, symmetricForm string) error {
 	if block, _ := pem.Decode(data); block != nil && block.Type == "OPENSSH PRIVATE KEY" {
 		return fmt.Errorf("%s is an OpenSSH private key, which is not supported; to verify a JWS, pass the matching .pub file; to decrypt a JWE, convert a copy to PEM (RSA or ECDSA keys: ssh-keygen -p -m PEM -f <copy>)", subject)
 	}
+	decoded, _ := decodeBase64Key(data)
+	if isJSONObjectText(data) || isJSONObjectText(decoded) {
+		return fmt.Errorf("%s is JSON, but not a JWK or JWK Set jwtd can use", subject)
+	}
 	return fmt.Errorf("%s is not PEM, DER, JWK, an X.509 certificate, or an SSH public key; if it holds a symmetric secret, pass it as %s", subject, symmetricForm)
+}
+
+// isJSONObjectText reports whether data opens like a JSON object, after an
+// optional byte order mark. It does not require valid JSON, so a truncated JWK
+// Set download counts. It only ever withholds a hint; it decides no key.
+func isJSONObjectText(data []byte) bool {
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	return bytes.HasPrefix(bytes.TrimSpace(data), []byte("{"))
 }
 
 // symmetricKey wraps opaque bytes used as a symmetric secret. Empty key
@@ -597,27 +649,79 @@ func parseDERKey(der []byte, blockType string) (any, error) {
 // Set, sel.kid selects the entries whose "kid" matches the token (a kid that
 // matches nothing is an error rather than a silent fallback), and sel.use /
 // sel.alg disambiguate when multiple entries remain.
+//
+// Entries of a set that jwtd cannot use are ignored, as RFC 7517 section 5 asks,
+// so one new key type does not disable the issuer's other keys. A kid that names
+// such an entry is an error, never a reason to pick a different key.
 func parseJWK(data []byte, sel keySelector) (any, error) {
 	// Try single JWK.
 	var jwk jose.JSONWebKey
-	if err := json.Unmarshal(data, &jwk); err == nil && jwk.Key != nil {
+	jwkErr := json.Unmarshal(data, &jwk)
+	if jwkErr == nil && jwk.Key != nil {
 		return jwkKey(jwk)
 	}
 
 	// Try JWK Set ({"keys": [...]}).
-	var jwks jose.JSONWebKeySet
+	var jwks struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.Unmarshal(data, &jwks); err == nil && len(jwks.Keys) > 0 {
-		candidates := jwks.Keys
-		if sel.kid != "" {
-			candidates = jwks.Key(sel.kid)
-			if len(candidates) == 0 {
-				return nil, fmt.Errorf("%w (kid %q)", errKIDNotFound, sel.kid)
-			}
-		}
-		return jwkKey(selectJWK(candidates, sel))
+		return parseJWKSet(jwks.Keys, sel)
 	}
 
+	if id, ok := identifyJWK(data); ok && jwkErr != nil {
+		return nil, fmt.Errorf("%w (kid %q): %w", errUnusableJWK, id, jwkErr)
+	}
 	return nil, fmt.Errorf("not a valid JWK or JWK Set")
+}
+
+// parseJWKSet parses the entries of a JWK Set one by one and returns the key
+// sel selects among those jwtd can use.
+func parseJWKSet(entries []json.RawMessage, sel keySelector) (any, error) {
+	var candidates []jose.JSONWebKey
+	var unusable error
+	for _, entry := range entries {
+		var jwk jose.JSONWebKey
+		err := json.Unmarshal(entry, &jwk)
+		if err == nil && jwk.Key == nil {
+			err = errors.New("the entry holds no key")
+		}
+		kid := jwk.KeyID
+		if err != nil {
+			kid, _ = identifyJWK(entry)
+		}
+		if sel.kid != "" && kid != sel.kid {
+			continue
+		}
+		if err != nil {
+			if unusable == nil {
+				unusable = fmt.Errorf("%w (kid %q): %w", errUnusableJWK, kid, err)
+			}
+			continue
+		}
+		candidates = append(candidates, jwk)
+	}
+	switch {
+	case len(candidates) > 0:
+		return jwkKey(selectJWK(candidates, sel))
+	case unusable != nil:
+		return nil, unusable
+	default:
+		return nil, fmt.Errorf("%w (kid %q)", errKIDNotFound, sel.kid)
+	}
+}
+
+// identifyJWK reports whether data is a JSON object with a "kty" member, which
+// is what makes it a JWK, and returns its kid ("" when absent or not a string).
+// It reads entries go-jose rejects.
+func identifyJWK(data []byte) (kid string, ok bool) {
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return "", false
+	}
+	kid, _ = m["kid"].(string)
+	_, ok = m["kty"]
+	return kid, ok
 }
 
 // selectJWK picks the best-matching entry from candidates (already filtered by

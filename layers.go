@@ -14,9 +14,17 @@ import (
 // every JWE layer. verify (--verify-key / JWTD_VERIFY_KEY) verifies every JWS
 // layer; without it, decrypt is offered for verification as well, which is the
 // single-key behaviour jwtd had before the two were separated.
+//
+// files is shared by every load of one run, so each key file is read once; the
+// CLI builds its keys with newTokenKeys, which sets it.
 type tokenKeys struct {
 	decrypt string
 	verify  string
+	files   *keyFiles
+}
+
+func newTokenKeys(decrypt, verify string) tokenKeys {
+	return tokenKeys{decrypt: decrypt, verify: verify, files: &keyFiles{}}
 }
 
 // verification reports the key a JWS layer is verified with and whether the
@@ -126,8 +134,13 @@ func openJSONJWS(jws *parsedJSONJWS, keys tokenKeys, nested bool) (*tokenLayer, 
 	// type cannot verify its alg — is left unchecked rather than INVALID: one
 	// party's key must be able to verify that party's signature. The payload
 	// is shared by every entry, so an unchecked entry cannot vouch for
-	// anything. A key that applies and does not verify is still INVALID, and
-	// a token on which no entry could be checked still fails below.
+	// anything. A key that could not be loaded at all is an error, not a skip;
+	// a key that applies and does not verify is still INVALID; and a token on
+	// which no entry could be checked still fails below.
+	label := "signature verification"
+	if nested {
+		label = "nested JWS signature verification"
+	}
 	multi := len(jws.signatures) > 1
 	var firstErr error
 	checked := false
@@ -135,7 +148,12 @@ func openJSONJWS(jws *parsedJSONJWS, keys tokenKeys, nested bool) (*tokenLayer, 
 		s := &jws.signatures[i]
 		kid, _ := headerKID(s.header)
 		alg := s.method.Alg()
-		key, err := loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: alg})
+		key, err := loadKeyForToken(keys.files, keyStr, keySelector{kid: kid, use: "sig", alg: alg})
+		if err != nil && !errors.Is(err, errKIDNotFound) && (!nested || explicit) {
+			// The key itself is unusable. That says nothing about whether it
+			// applies to this entry, so it must not pass as a skip.
+			return nil, fmt.Errorf("%s: error loading key: %w", label, err)
+		}
 		if err == nil && multi && !slices.Contains(validMethodsForKey(publicKeyForVerification(key)), alg) {
 			err = fmt.Errorf("the key cannot verify %s signatures", alg)
 		} else if err != nil {
@@ -163,10 +181,8 @@ func openJSONJWS(jws *parsedJSONJWS, keys tokenKeys, nested bool) (*tokenLayer, 
 			jws.signatures[i].skipped = ""
 		}
 		switch {
-		case !nested:
-			return nil, fmt.Errorf("signature verification: %w", firstErr)
-		case explicit:
-			return nil, fmt.Errorf("nested JWS signature verification: %w", firstErr)
+		case !nested || explicit:
+			return nil, fmt.Errorf("%s: %w", label, firstErr)
 		default:
 			l.sigSkipped = firstErr.Error()
 			return l, nil
@@ -187,7 +203,7 @@ func openJSONJWE(token string, jwe *jose.JSONWebEncryption, header map[string]an
 		return l, nil
 	}
 
-	plaintext, idx, err := decryptJSONJWE(jwe, header, meta, keys.decrypt)
+	plaintext, idx, err := decryptJSONJWE(jwe, header, meta, keys)
 	if err != nil {
 		if nested {
 			return l, nil
@@ -219,7 +235,7 @@ func openSDJWT(sd *parsedSDJWT, keys tokenKeys, nested bool) (*tokenLayer, error
 	kid, err := headerKID(sd.issuer.header)
 	if err == nil {
 		var key any
-		key, err = loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: sd.issuer.method.Alg()})
+		key, err = loadKeyForToken(keys.files, keyStr, keySelector{kid: kid, use: "sig", alg: sd.issuer.method.Alg()})
 		if err == nil {
 			valid, reason := verifyLoadedKeySignature(sd.issuer, key)
 			l.sig = &verdict{valid: valid}
@@ -260,7 +276,7 @@ func openJWT(p *parsedJWT, keys tokenKeys, nested bool) (*tokenLayer, error) {
 	kid, err := headerKID(p.header)
 	if err == nil {
 		var key any
-		key, err = loadKeyForToken(keyStr, keySelector{kid: kid, use: "sig", alg: p.method.Alg()})
+		key, err = loadKeyForToken(keys.files, keyStr, keySelector{kid: kid, use: "sig", alg: p.method.Alg()})
 		if err == nil {
 			valid, reason := verifyLoadedKeySignature(p, key)
 			l.sig = &verdict{valid: valid}
@@ -295,7 +311,7 @@ func openJWE(token string, jwe *jose.JSONWebEncryption, header map[string]any, k
 		return l, nil
 	}
 
-	plaintext, err := decryptJWE(jwe, header, keys.decrypt)
+	plaintext, err := decryptJWE(jwe, header, keys)
 	if err != nil {
 		if nested {
 			return l, nil
@@ -315,13 +331,13 @@ func openJWE(token string, jwe *jose.JSONWebEncryption, header map[string]any, k
 
 // decryptJWE loads the decryption key the header selects and decrypts. It is
 // the one place the JWE key-load-and-decrypt sequence lives.
-func decryptJWE(jwe *jose.JSONWebEncryption, header map[string]any, keyStr string) ([]byte, error) {
+func decryptJWE(jwe *jose.JSONWebEncryption, header map[string]any, keys tokenKeys) ([]byte, error) {
 	kid, err := headerKID(header)
 	if err != nil {
 		return nil, err
 	}
 	alg, _ := header["alg"].(string)
-	key, err := loadKeyForToken(keyStr, keySelector{kid: kid, use: "enc", alg: alg})
+	key, err := loadKeyForToken(keys.files, keys.decrypt, keySelector{kid: kid, use: "enc", alg: alg})
 	if err != nil {
 		return nil, fmt.Errorf("loading decryption key: %w", err)
 	}

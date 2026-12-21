@@ -2302,3 +2302,30 @@ func TestJWSHeaderExtensionsAreRefused(t *testing.T) {
 		t.Fatalf(`"b64": true: out=%q err=%v`, out, err)
 	}
 }
+
+// TestRun_EmptyCheckFlagsAreRejected: an unset shell variable must not turn a
+// requested check off. Every flag that asks for a check, or supplies the key
+// for one, is refused when it was given with an empty value.
+func TestRun_EmptyCheckFlagsAreRejected(t *testing.T) {
+	token := makeJWT(`{"alg":"RS256"}`, `{"sub":"x","exp":1}`, "garbage")
+	// A key in the environment must not stand in for the empty flag either.
+	t.Setenv("JWTD_KEY", "raw:from-env")
+
+	for _, flag := range []string{"key", "verify-key", "aud", "iss", "sub", "alg", "at"} {
+		t.Run(flag, func(t *testing.T) {
+			out, _, err := runCLI(t, "--claim", "sub", "--"+flag, "", token)
+			if err == nil || !strings.Contains(err.Error(), "--"+flag+" requires a") {
+				t.Fatalf("err = %v, want an empty --%s rejection", err, flag)
+			}
+			if out != "" {
+				t.Errorf("stdout = %q, want nothing", out)
+			}
+		})
+	}
+
+	t.Run("before the token is read", func(t *testing.T) {
+		if _, _, err := runCLI(t, "--key", "", ""); err == nil || !strings.Contains(err.Error(), "--key requires a") {
+			t.Fatalf("err = %v, want the flag error before the token error", err)
+		}
+	})
+}

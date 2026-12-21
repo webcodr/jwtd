@@ -911,3 +911,49 @@ func TestReadDiffTokens_ArgumentsBeforeStdin(t *testing.T) {
 		t.Errorf("two argument tokens: (%q, %q, %v)", a, b, err)
 	}
 }
+
+func TestDiff_EmptyKeyIsRejected(t *testing.T) {
+	token := makeJWT(`{"alg":"HS256"}`, `{"sub":"x"}`, "sig")
+	_, _, err := runDiffCLI(t, "--key", "", token, token)
+	if err == nil || !strings.Contains(err.Error(), "--key requires a") {
+		t.Fatalf("err = %v, want an empty --key rejection", err)
+	}
+}
+
+// TestDiff_HeaderMovedOutOfProtection: whether a parameter is signed is part of
+// what a token says, so moving one between the protected and the unprotected
+// header is a difference even though the merged header is unchanged.
+func TestDiff_HeaderMovedOutOfProtection(t *testing.T) {
+	key := generateRSAKey(t)
+	payload := []byte(`{"sub":"x"}`)
+	signed := makeFlattenedJWSJSON(t, map[string]any{"alg": "RS256", "kid": "k"}, nil, payload, jwt.SigningMethodRS256, key)
+	var m map[string]any
+	if err := decodeJSON([]byte(signed), &m); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the signature string, so the header placement is the only difference.
+	m["protected"] = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	m["header"] = map[string]any{"kid": "k"}
+	moved, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, args := range map[string][]string{
+		"signed first": {signed, string(moved)},
+		"moved first":  {string(moved), signed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, _, err := runDiffCLI(t, append([]string{"--color=never", "--exit-code"}, args...)...)
+			if !errors.Is(err, errTokensDiffer) {
+				t.Fatalf("err = %v, want errTokensDiffer\n%s", err, out)
+			}
+			assertOutputContains(t, out, "Header", "kid")
+		})
+	}
+
+	out, _, err := runDiffCLI(t, "--color=never", "--exit-code", string(moved), string(moved))
+	if err != nil || !strings.Contains(out, "No differences.") {
+		t.Fatalf("identical tokens: err = %v\n%s", err, out)
+	}
+}

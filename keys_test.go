@@ -13,11 +13,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -969,7 +972,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keySig.PublicKey, KeyID: "shared", Use: "sig"},
 		)
 
-		loadedSig, err := loadKeyForToken(path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
+		loadedSig, err := loadKeyForToken(nil, path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
 		if err != nil {
 			t.Fatalf("loading sig key: %v", err)
 		}
@@ -977,7 +980,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			t.Error("expected sig key when use=sig")
 		}
 
-		loadedEnc, err := loadKeyForToken(path, keySelector{kid: "shared", use: "enc", alg: "RSA-OAEP-256"})
+		loadedEnc, err := loadKeyForToken(nil, path, keySelector{kid: "shared", use: "enc", alg: "RSA-OAEP-256"})
 		if err != nil {
 			t.Fatalf("loading enc key: %v", err)
 		}
@@ -992,7 +995,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keySig.PublicKey, KeyID: "shared", Use: "sig", Algorithm: "RS256"},
 		)
 
-		loaded, err := loadKeyForToken(path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
+		loaded, err := loadKeyForToken(nil, path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
 		if err != nil {
 			t.Fatalf("loading key: %v", err)
 		}
@@ -1007,7 +1010,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keySig.PublicKey, KeyID: "shared"},
 		)
 
-		loaded, err := loadKeyForToken(path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
+		loaded, err := loadKeyForToken(nil, path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
 		if err != nil {
 			t.Fatalf("loading key: %v", err)
 		}
@@ -1022,7 +1025,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keySig.PublicKey, KeyID: "k-sig", Use: "sig", Algorithm: "RS256"},
 		)
 
-		loaded, err := loadKeyForToken(path, keySelector{use: "sig", alg: "RS256"})
+		loaded, err := loadKeyForToken(nil, path, keySelector{use: "sig", alg: "RS256"})
 		if err != nil {
 			t.Fatalf("loading key: %v", err)
 		}
@@ -1037,7 +1040,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keyOther.PublicKey, KeyID: "shared", Use: "enc", Algorithm: "RSA-OAEP-256"},
 		)
 
-		loaded, err := loadKeyForToken(path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
+		loaded, err := loadKeyForToken(nil, path, keySelector{kid: "shared", use: "sig", alg: "RS256"})
 		if err != nil {
 			t.Fatalf("loading key: %v", err)
 		}
@@ -1051,7 +1054,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 			jose.JSONWebKey{Key: &keySig.PublicKey, KeyID: "k-sig", Use: "sig", Algorithm: "RS256"},
 		)
 
-		if _, err := loadKeyForToken(path, keySelector{kid: "missing", use: "sig", alg: "RS256"}); !errors.Is(err, errKIDNotFound) {
+		if _, err := loadKeyForToken(nil, path, keySelector{kid: "missing", use: "sig", alg: "RS256"}); !errors.Is(err, errKIDNotFound) {
 			t.Fatalf("expected errKIDNotFound, got %v", err)
 		}
 	})
@@ -1059,7 +1062,7 @@ func TestLoadKeyForToken_JWKSetDisambiguatesByUseAndAlg(t *testing.T) {
 	t.Run("empty oct still fails closed when use and alg match", func(t *testing.T) {
 		path := writeTextKeyFile(t, "oct.jwk", `{"keys":[{"kty":"oct","kid":"a","use":"sig","alg":"HS256","k":""}]}`)
 
-		if _, err := loadKeyForToken(path, keySelector{kid: "a", use: "sig", alg: "HS256"}); !errors.Is(err, errEmptyKey) {
+		if _, err := loadKeyForToken(nil, path, keySelector{kid: "a", use: "sig", alg: "HS256"}); !errors.Is(err, errEmptyKey) {
 			t.Fatalf("expected errEmptyKey, got %v", err)
 		}
 	})
@@ -1172,5 +1175,153 @@ func TestLoadKey_InlineSSHLineHint(t *testing.T) {
 	_, err = loadKey(sshAuthorizedLine(t, pub, "user@host"))
 	if err == nil || !strings.Contains(err.Error(), "pass the path to its .pub file") {
 		t.Fatalf("err = %v, want a hint to pass the .pub file path", err)
+	}
+}
+
+// pipeKeyArg returns a key argument that can be read only once, as shell
+// process substitution (--key <(curl ...)) produces.
+func pipeKeyArg(t *testing.T, prefix string, data []byte) string {
+	t.Helper()
+	if _, err := os.Stat("/dev/fd"); err != nil {
+		t.Skip("no /dev/fd on this platform")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s/dev/fd/%d", prefix, r.Fd())
+}
+
+// TestPipedKeyIsReadOnce: a key passed by process substitution is empty on a
+// second read, so every signature, token, and diff side must share one read.
+// The multi-signature case failed open: the empty read was taken for "this key
+// does not apply", and the invalid second signature was skipped.
+func TestPipedKeyIsReadOnce(t *testing.T) {
+	good, forger := generateRSAKey(t), generateDistinctRSAKey(t)
+	pem, err := os.ReadFile(writeRSAPublicKeyFile(t, &good.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := signJWT(t, good, jwt.MapClaims{"sub": "x"})
+
+	t.Run("invalid second signature", func(t *testing.T) {
+		multi := makeGeneralJWSJSON(t, []byte(`{"sub":"x"}`), []jwsEntry{
+			{protected: map[string]any{"alg": "RS256"}, method: jwt.SigningMethodRS256, key: good},
+			{protected: map[string]any{"alg": "RS256"}, method: jwt.SigningMethodRS256, key: forger},
+		})
+		out, _, err := runCLI(t, "--claim", "sub", "--key", pipeKeyArg(t, "", pem), multi)
+		if !errors.Is(err, errInvalidSignature) || out != "" {
+			t.Fatalf("out = %q, err = %v; want nothing and errInvalidSignature", out, err)
+		}
+	})
+	t.Run("diff", func(t *testing.T) {
+		if _, _, err := runDiffCLI(t, "--key", pipeKeyArg(t, "", pem), token, token); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("stream", func(t *testing.T) {
+		out, stderr, err := runCLIWithStdin(t, token+"\n"+token+"\n", "--stream", "--claim", "sub", "--key", pipeKeyArg(t, "", pem))
+		if err != nil || out != "x\nx\n" {
+			t.Fatalf("out = %q, err = %v\n%s", out, err, stderr)
+		}
+	})
+	t.Run("hmac secret file", func(t *testing.T) {
+		secret := []byte("a-shared-secret")
+		hs := signJWTWithHMAC(t, secret, jwt.MapClaims{"sub": "x"})
+		if _, _, err := runDiffCLI(t, "--key", pipeKeyArg(t, "hmac:", secret), hs, hs); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestMultiSignature_UnusableKeyIsNotASkip: only a key that does not apply to
+// an entry leaves it unchecked. A key the token names but jwtd cannot use must
+// fail the token.
+func TestMultiSignature_UnusableKeyIsNotASkip(t *testing.T) {
+	key := generateRSAKey(t)
+	pub, err := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey, KeyID: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := writeTempFile(t, "set.json", []byte(`{"keys":[`+string(pub)+`,{"kty":"oct","kid":"b","k":""}]}`))
+	multi := makeGeneralJWSJSON(t, []byte(`{"sub":"x"}`), []jwsEntry{
+		{protected: map[string]any{"alg": "RS256", "kid": "a"}, method: jwt.SigningMethodRS256, key: key},
+		{protected: map[string]any{"alg": "RS256", "kid": "b"}, method: jwt.SigningMethodRS256, key: key},
+	})
+	out, _, err := runCLI(t, "--claim", "sub", "--key", set, multi)
+	if !errors.Is(err, errEmptyKey) || out != "" {
+		t.Fatalf("out = %q, err = %v; want nothing and errEmptyKey", out, err)
+	}
+}
+
+// TestLoadKey_JWKSetIgnoresUnusableEntries: RFC 7517 section 5 has consumers
+// ignore entries they do not understand, so one new key type must not take the
+// issuer's other keys down with it.
+func TestLoadKey_JWKSetIgnoresUnusableEntries(t *testing.T) {
+	key := generateECKey(t)
+	pub, err := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey, KeyID: "good"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const akp = `{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}`
+	const k256 = `{"kty":"EC","crv":"secp256k1","kid":"btc","x":"AAAA","y":"AAAA"}`
+	set := writeTempFile(t, "set.json", []byte(`{"keys":[`+akp+`,`+k256+`,`+string(pub)+`]}`))
+
+	for _, kid := range []string{"good", ""} {
+		loaded, err := loadKeyForKID(set, kid)
+		if err != nil {
+			t.Fatalf("kid %q: %v", kid, err)
+		}
+		if got, ok := loaded.(*ecdsa.PublicKey); !ok || !got.Equal(&key.PublicKey) {
+			t.Fatalf("kid %q: loaded %T, want the usable EC key", kid, loaded)
+		}
+	}
+
+	// A kid naming an unusable entry must not fall back to another key.
+	_, err = loadKeyForKID(set, "pq")
+	if err == nil || !strings.Contains(err.Error(), `"pq"`) || strings.Contains(err.Error(), "hmac:") {
+		t.Fatalf("err = %v, want an error naming the unusable entry without an hmac: hint", err)
+	}
+	if _, err := loadKeyForKID(set, "missing"); !errors.Is(err, errKIDNotFound) {
+		t.Fatalf("err = %v, want errKIDNotFound", err)
+	}
+}
+
+// TestLoadKey_JSONNeverGetsTheSymmetricHint: following "pass it as hmac:" for a
+// published JWK Set would turn public bytes into a forgeable HMAC secret.
+func TestLoadKey_JSONNeverGetsTheSymmetricHint(t *testing.T) {
+	const akp = `{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}`
+	for name, data := range map[string]string{
+		"unsupported JWK":       akp,
+		"only unsupported keys": `{"keys":[` + akp + `]}`,
+		"empty set":             `{"keys":[]}`,
+		"truncated set":         `{"keys":[` + akp,
+		"other JSON":            `{"jwks_uri":"https://issuer.example/jwks.json"}`,
+		"set with a BOM":        "\ufeff" + `{"keys":[` + akp + `]}`,
+		"base64 of a set":       base64.StdEncoding.EncodeToString([]byte(`{"keys":[` + akp + `]}`)),
+		"base64 of other JSON":  base64.StdEncoding.EncodeToString([]byte(`{"jwks_uri":"x"}`)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := map[string]string{"file": writeTempFile(t, "key.json", []byte(data))}
+			if strings.HasPrefix(name, "base64") {
+				args["inline"] = data
+			}
+			for form, arg := range args {
+				_, err := loadKey(arg)
+				if err == nil {
+					t.Fatalf("%s: loaded, want an error", form)
+				}
+				if strings.Contains(err.Error(), "symmetric") || strings.Contains(err.Error(), "hmac:") {
+					t.Errorf("%s: err = %v, must not suggest a symmetric secret", form, err)
+				}
+			}
+		})
 	}
 }
