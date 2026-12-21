@@ -130,9 +130,9 @@ func renderOpenedLayer(w, errw io.Writer, l *tokenLayer, opts decodeOptions) err
 // Each line is bounded by maxStdinTokenBytes so an unbounded stream cannot
 // exhaust memory. In human mode, decoded tokens are separated by a dimmed "---"
 // divider; under --json, one compact JSON object is emitted per line (NDJSON).
-// Processing continues past individual token failures and returns
-// errStreamFailed at EOF if any token failed, or errNoToken if no tokens were
-// supplied.
+// Processing continues past individual token failures, over-long lines
+// included, and returns errStreamFailed at EOF if any token failed, or
+// errNoToken if no tokens were supplied.
 func runStream(in io.Reader, out, errw io.Writer, opts decodeOptions) error {
 	opts.compactJSON = opts.jsonOut
 	br := bufio.NewReader(in)
@@ -147,6 +147,20 @@ func runStream(in io.Reader, out, errw io.Writer, opts decodeOptions) error {
 		if err != nil {
 			lineNum++
 			_, _ = fmt.Fprintf(errw, "Error (line %d): %v\n", lineNum, err)
+			var tooLong *lineTooLongError
+			if !errors.As(err, &tooLong) {
+				return errStreamFailed
+			}
+			// Only this line is lost: the tokens after it are still checked.
+			processed++
+			failed++
+			rest := skipLine(br, tooLong.sliceErr)
+			if rest == nil {
+				continue
+			}
+			if !errors.Is(rest, io.EOF) {
+				_, _ = fmt.Fprintf(errw, "Error (line %d): reading stdin: %v\n", lineNum, rest)
+			}
 			return errStreamFailed
 		}
 		if eof && rawLine == "" {
@@ -222,6 +236,26 @@ func isSilentVerdictError(err error) bool {
 		errors.Is(err, errStreamFailed)
 }
 
+// lineTooLongError reports a line over the limit. sliceErr is the state of the
+// read that crossed it, which tells skipLine whether the line had ended.
+type lineTooLongError struct {
+	limit    int
+	sliceErr error
+}
+
+func (e *lineTooLongError) Error() string {
+	return fmt.Sprintf("reading stdin: line exceeds the %d byte limit", e.limit)
+}
+
+// skipLine discards the rest of a line without buffering it, continuing from
+// the outcome of the last ReadSlice. It returns nil at the end of the line.
+func skipLine(r *bufio.Reader, sliceErr error) error {
+	for errors.Is(sliceErr, bufio.ErrBufferFull) {
+		_, sliceErr = r.ReadSlice('\n')
+	}
+	return sliceErr
+}
+
 // readBoundedLine reads one '\n'-delimited line up to maxBytes (excluding the
 // trailing CR/LF), failing immediately if a line exceeds maxBytes rather than
 // buffering unbounded input.
@@ -234,7 +268,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (line string, eof bool, err 
 		// against the limit — wherever the reader's buffer boundary fell. The
 		// raw cap keeps a run of CRs from buffering without bound.
 		if buf.Len() > maxBytes+2 || len(bytes.TrimRight(buf.Bytes(), "\r\n")) > maxBytes {
-			return "", false, fmt.Errorf("reading stdin: line exceeds the %d byte limit", maxBytes)
+			return "", false, &lineTooLongError{limit: maxBytes, sliceErr: sliceErr}
 		}
 		switch {
 		case sliceErr == nil:
@@ -252,7 +286,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (line string, eof bool, err 
 // runInteractiveLoop runs a looping readline session on an interactive TTY,
 // decoding tokens until an empty line, "exit"/"quit", EOF (Ctrl+D), or Ctrl+C.
 func runInteractiveLoop(out, errw io.Writer, opts decodeOptions) (err error) {
-	rl, err := readline.New("Enter JWT/JWE (empty line or Ctrl+D to quit): ")
+	rl, err := newPrompt("Enter JWT/JWE (empty line or Ctrl+D to quit): ")
 	if err != nil {
 		return fmt.Errorf("initializing readline: %w", err)
 	}

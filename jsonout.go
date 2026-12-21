@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"time"
+	"unicode/utf8"
 )
 
 // jwtJSON is the machine-readable form of a decoded JWT. Numbers are preserved
@@ -13,12 +14,15 @@ import (
 // so consumers can do their own date math. signatureValid is present only when
 // a key was supplied.
 type jwtJSON struct {
-	Header         map[string]any `json:"header"`
-	Certificates   []certJSON     `json:"certificates,omitempty"`
-	Payload        any            `json:"payload"`
-	Signature      string         `json:"signature"`
-	SignatureValid *bool          `json:"signatureValid,omitempty"`
-	ClaimsValid    *bool          `json:"claimsValid,omitempty"`
+	Header       map[string]any `json:"header"`
+	Certificates []certJSON     `json:"certificates,omitempty"`
+	Payload      any            `json:"payload"`
+	// PayloadEncoding is "base64url" when the payload is not text (see
+	// textOrBase64URL), and absent otherwise.
+	PayloadEncoding string `json:"payloadEncoding,omitempty"`
+	Signature       string `json:"signature"`
+	SignatureValid  *bool  `json:"signatureValid,omitempty"`
+	ClaimsValid     *bool  `json:"claimsValid,omitempty"`
 }
 
 // jweJSON is the machine-readable form of a JWE. Without a key it reports the
@@ -42,13 +46,16 @@ type jweJSON struct {
 	ProtectedHeader    map[string]any        `json:"protectedHeader"`
 	UnprotectedHeader  map[string]any        `json:"unprotectedHeader,omitempty"`
 	AAD                string                `json:"aad,omitempty"`
+	AADEncoding        string                `json:"aadEncoding,omitempty"`
 	Recipients         []jweJSONRecipientOut `json:"recipients,omitempty"`
 	DecryptedRecipient *int                  `json:"decryptedRecipient,omitempty"`
 	Certificates       []certJSON            `json:"certificates,omitempty"`
 	Encrypted          *jweEncrypted         `json:"encrypted,omitempty"`
 	DecryptedPayload   *any                  `json:"decryptedPayload,omitempty"`
-	Nested             any                   `json:"nested,omitempty"`
-	ClaimsValid        *bool                 `json:"claimsValid,omitempty"`
+	// DecryptedPayloadEncoding is as PayloadEncoding in jwtJSON.
+	DecryptedPayloadEncoding string `json:"decryptedPayloadEncoding,omitempty"`
+	Nested                   any    `json:"nested,omitempty"`
+	ClaimsValid              *bool  `json:"claimsValid,omitempty"`
 }
 
 type jweEncrypted struct {
@@ -202,16 +209,18 @@ func layerJSON(l *tokenLayer) any {
 	}
 	if p := l.jws; p != nil {
 		var payload any
+		var encoding string
 		if p.claims != nil {
 			payload = map[string]any(p.claims)
 		} else {
-			payload = string(p.rawPayload)
+			payload, encoding = textOrBase64URL(p.rawPayload)
 		}
 		out := &jwtJSON{
-			Header:       p.header,
-			Certificates: certificatesJSON(p.header),
-			Payload:      payload,
-			Signature:    p.parts[2],
+			Header:          p.header,
+			Certificates:    certificatesJSON(p.header),
+			Payload:         payload,
+			PayloadEncoding: encoding,
+			Signature:       p.parts[2],
 		}
 		if l.sig != nil {
 			valid := l.sig.valid
@@ -228,7 +237,7 @@ func layerJSON(l *tokenLayer) any {
 		// the union holds whichever of the two carries x5c.
 		out.Certificates = certificatesJSON(jweRecipientHeader(l.header, l.jweJSON, -1))
 		if l.jweJSON.aad != "" {
-			out.AAD = string(l.jweJSON.aadBytes)
+			out.AAD, out.AADEncoding = textOrBase64URL(l.jweJSON.aadBytes)
 		}
 		out.Recipients = jsonJWERecipientsOut(l.jweJSON)
 		if l.decrypted && l.jweJSON.decryptedIdx >= 0 {
@@ -249,7 +258,8 @@ func layerJSON(l *tokenLayer) any {
 		}
 		return out
 	}
-	payload := jsonPayloadValue(l.plaintext)
+	payload, encoding := jsonPayloadValue(l.plaintext)
+	out.DecryptedPayloadEncoding = encoding
 	out.DecryptedPayload = &payload
 	if l.nested != nil {
 		out.Nested = layerJSON(l.nested)
@@ -259,13 +269,28 @@ func layerJSON(l *tokenLayer) any {
 
 // jsonPayloadValue decodes a decrypted payload as JSON when possible so it nests
 // as structured data, preserving exact numbers; otherwise it is returned as a
-// string. Nested tokens therefore appear as their compact string form.
-func jsonPayloadValue(plaintext []byte) any {
+// string, with the encoding textOrBase64URL reports. Nested tokens therefore
+// appear as their compact string form.
+func jsonPayloadValue(plaintext []byte) (value any, encoding string) {
 	var v any
 	if err := decodeJSON(plaintext, &v); err == nil {
-		return v
+		return v, ""
 	}
-	return string(plaintext)
+	return textOrBase64URL(plaintext)
+}
+
+// encodingBase64URL marks a JSON string that holds unpadded base64url.
+const encodingBase64URL = "base64url"
+
+// textOrBase64URL returns bytes as a JSON-safe string: as they are when they
+// are valid UTF-8, with an empty encoding, else as base64url. encoding/json
+// replaces each invalid byte with U+FFFD, which would silently lose binary
+// payloads such as a wrapped key.
+func textOrBase64URL(b []byte) (text, encoding string) {
+	if utf8.Valid(b) {
+		return string(b), ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b), encodingBase64URL
 }
 
 // base64URLLen returns the decoded byte length of a base64url part, or -1 when

@@ -107,7 +107,7 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 		}
 		return writeSelected(w, l.header, sel, jsonOut)
 	case selectPayload:
-		return writeInnermostPayload(w, l, sel, jsonOut)
+		return writeInnermostPayload(w, errw, l, sel, jsonOut)
 	default:
 		if l.jwe != nil && !l.decrypted {
 			return errors.New("--claim requires --key to decrypt the JWE")
@@ -127,7 +127,7 @@ func extractLayer(w, errw io.Writer, l *tokenLayer, checks claimChecks, sel sele
 // writeInnermostPayload prints the payload of the deepest layer: a JWS's claims,
 // or a decrypted JWE's JSON value or text. "Payload" means the claims for a JWT,
 // so it does for a JWT wrapped in a JWE too.
-func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bool) error {
+func writeInnermostPayload(w, errw io.Writer, l *tokenLayer, sel selection, jsonOut bool) error {
 	in := l.innermost()
 	if in.jws != nil {
 		if in.jws.claims != nil {
@@ -137,7 +137,7 @@ func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bo
 			return writeSelected(w, map[string]any(in.jws.claims), sel, jsonOut)
 		}
 		if jsonOut {
-			return writeCompactJSON(w, string(in.jws.rawPayload))
+			return writeRawPayloadJSON(w, errw, in.jws.rawPayload)
 		}
 		_, err := fmt.Fprintln(w, escapeTerminalText(in.jws.rawPayload))
 		return err
@@ -150,7 +150,7 @@ func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bo
 			return writeSelected(w, in.jsonJWS.jsonValue, sel, jsonOut)
 		}
 		if jsonOut {
-			return writeCompactJSON(w, string(in.jsonJWS.rawPayload))
+			return writeRawPayloadJSON(w, errw, in.jsonJWS.rawPayload)
 		}
 		_, err := fmt.Fprintln(w, escapeTerminalText(in.jsonJWS.rawPayload))
 		return err
@@ -171,10 +171,23 @@ func writeInnermostPayload(w io.Writer, l *tokenLayer, sel selection, jsonOut bo
 	// A text plaintext is still JSON under --json, as jsonPayloadValue reports
 	// it, so a --json consumer never receives raw text.
 	if jsonOut {
-		return writeCompactJSON(w, string(in.plaintext))
+		return writeRawPayloadJSON(w, errw, in.plaintext)
 	}
 	_, err := fmt.Fprintln(w, escapeTerminalText(in.plaintext))
 	return err
+}
+
+// writeRawPayloadJSON prints a payload that is not JSON as a JSON string. The
+// output is the bare value, with no field to mark an encoding in, so a binary
+// payload printed as base64url is noted on stderr.
+func writeRawPayloadJSON(w, errw io.Writer, payload []byte) error {
+	text, encoding := textOrBase64URL(payload)
+	if encoding != "" {
+		if _, err := fmt.Fprintf(errw, "Note: the payload is not valid UTF-8 text; printed as %s.\n", encoding); err != nil {
+			return err
+		}
+	}
+	return writeCompactJSON(w, text)
 }
 
 // writeSelected renders an extracted value. A header or payload is formatted

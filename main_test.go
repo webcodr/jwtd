@@ -2329,3 +2329,24 @@ func TestRun_EmptyCheckFlagsAreRejected(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeToken_ByteOrderMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"\ufeffa.b.c\n":            "a.b.c",
+		"\ufeffBearer a.b.c":       "a.b.c",
+		"\ufeff{\"payload\":\"\"}": `{"payload":""}`,
+		"\ufeff":                   "",
+	} {
+		if got := sanitizeToken(in); got != want {
+			t.Errorf("sanitizeToken(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestPromptWritesToStderr: stdout carries the decoded output, so it must stay
+// clean when it is captured while the token is typed at the prompt.
+func TestPromptWritesToStderr(t *testing.T) {
+	if got := promptConfig("Enter: ").Stdout; got != os.Stderr {
+		t.Errorf("the prompt writes to %v, want stderr", got)
+	}
+}

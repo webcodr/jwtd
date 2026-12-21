@@ -180,6 +180,9 @@ function Test-Signature {
     }
 
     Get-RemoteFile -Url "$BaseUrl/checksums.txt.sigstore.json" -Destination 'checksums.txt.sigstore.json'
+    # Windows PowerShell 5.1 turns redirected native stderr into a terminating
+    # error under 'Stop', and cosign reports success there. The exit code decides.
+    $ErrorActionPreference = 'Continue'
     & $cosign.Path verify-blob `
         --bundle 'checksums.txt.sigstore.json' `
         --certificate-identity-regexp $CertificateIdentityRegexp `
@@ -333,11 +336,20 @@ function Install-Jwtd {
             Move-Item -Path $staged -Destination $installed -Force
             $staged = $null
         } catch {
+            # The old binary is already renamed aside: put it back, so a failed
+            # upgrade leaves the previous version working.
+            if ((Test-Path -Path $retired) -and -not (Test-Path -Path $installed)) {
+                Move-Item -Path $retired -Destination $installed -Force -ErrorAction SilentlyContinue
+            }
             Write-Die "could not install into $installDir (choose another directory with -Dir)"
         }
         Remove-Item -Path $retired -Force -ErrorAction SilentlyContinue
 
-        $reported = & $installed --version 2>$null
+        # See Test-Signature for the preference; the block keeps it local.
+        $reported = & {
+            $ErrorActionPreference = 'Continue'
+            & $installed --version 2>$null
+        }
         if ($LASTEXITCODE -ne 0 -or -not $reported) {
             $reported = 'jwtd'
         }

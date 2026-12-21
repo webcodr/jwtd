@@ -625,6 +625,9 @@ func readStdinToken() (string, error) {
 // a token, so tokens copied from DevTools, curl output, logs, or emails still
 // parse. Tokens never contain whitespace themselves.
 func sanitizeToken(s string) string {
+	// A file saved by Windows tools may open with a byte order mark, which is
+	// not whitespace.
+	s = strings.TrimPrefix(s, "\ufeff")
 	s = stripMatchingQuotes(strings.TrimSpace(s))
 
 	hadAuthHeader := false
@@ -666,9 +669,20 @@ func stripMatchingQuotes(s string) string {
 	return s
 }
 
+// newPrompt starts a readline prompt.
+func newPrompt(prompt string) (*readline.Instance, error) {
+	return readline.NewEx(promptConfig(prompt))
+}
+
+// promptConfig puts the prompt on stderr. readline defaults to stdout, which
+// would put the prompt and the echoed token into captured output.
+func promptConfig(prompt string) *readline.Config {
+	return &readline.Config{Prompt: prompt, Stdout: os.Stderr}
+}
+
 // readInteractive prompts the user for a token using readline.
 func readInteractive() (token string, err error) {
-	rl, err := readline.New("Enter JWT/JWE: ")
+	rl, err := newPrompt("Enter JWT/JWE: ")
 	if err != nil {
 		return "", fmt.Errorf("initializing readline: %w", err)
 	}

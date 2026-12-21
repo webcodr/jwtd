@@ -98,7 +98,15 @@ download() {
 		curl -fsSL --proto '=https' --tlsv1.2 -o "$destination" "$url" ||
 			die "could not download $url (check the release tag and your network connection)"
 	elif have wget; then
-		wget -q --https-only -O "$destination" "$url" ||
+		# --https-only is a GNU option; BusyBox wget (Alpine) rejects it. Every URL
+		# here is https already, and the checksum is verified either way.
+		https_only=
+		if wget --help 2>&1 | grep -q -e '--https-only'; then
+			https_only=--https-only
+		fi
+		# Unquoted on purpose: empty must expand to no argument at all.
+		# shellcheck disable=SC2086
+		wget -q $https_only -O "$destination" "$url" ||
 			die "could not download $url (check the release tag and your network connection)"
 	else
 		die "neither curl nor wget is available; install one of them and re-run"

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/go-jose/go-jose/v4"
@@ -167,6 +168,7 @@ func loadKeyFile(files *keyFiles, path string, sel keySelector) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading key file %q: %w", path, err)
 	}
+	data = trimBOM(data)
 	if len(data) == 0 {
 		return nil, fmt.Errorf("key file %q is empty", path)
 	}
@@ -219,12 +221,18 @@ func loadInlineKey(keyStr string, sel keySelector) (any, error) {
 // public keys never reach here: they are parsed, or fail with a final
 // sshKeyError.) JSON gets no symmetric hint either: it is most likely a JWK Set
 // or another published document, and following the hint would turn public bytes
-// into an HMAC secret anyone can sign with.
+// into an HMAC secret anyone can sign with. The same goes for PEM, which holds
+// a key or a certificate but never a shared secret.
 func unsupportedKeyError(data []byte, subject, symmetricForm string) error {
 	if block, _ := pem.Decode(data); block != nil && block.Type == "OPENSSH PRIVATE KEY" {
 		return fmt.Errorf("%s is an OpenSSH private key, which is not supported; to verify a JWS, pass the matching .pub file; to decrypt a JWE, convert a copy to PEM (RSA or ECDSA keys: ssh-keygen -p -m PEM -f <copy>)", subject)
 	}
 	decoded, _ := decodeBase64Key(data)
+	for _, candidate := range [][]byte{data, decoded} {
+		if block, _ := pem.Decode(candidate); block != nil {
+			return fmt.Errorf("%s holds a PEM %q block jwtd cannot read as a key", subject, block.Type)
+		}
+	}
 	if isJSONObjectText(data) || isJSONObjectText(decoded) {
 		return fmt.Errorf("%s is JSON, but not a JWK or JWK Set jwtd can use", subject)
 	}
@@ -235,8 +243,13 @@ func unsupportedKeyError(data []byte, subject, symmetricForm string) error {
 // optional byte order mark. It does not require valid JSON, so a truncated JWK
 // Set download counts. It only ever withholds a hint; it decides no key.
 func isJSONObjectText(data []byte) bool {
-	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	return bytes.HasPrefix(bytes.TrimSpace(data), []byte("{"))
+	return bytes.HasPrefix(bytes.TrimSpace(trimBOM(data)), []byte("{"))
+}
+
+// trimBOM drops a leading UTF-8 byte order mark, which Windows tools add when
+// saving text. No structured key format starts with those bytes.
+func trimBOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte("\ufeff"))
 }
 
 // symmetricKey wraps opaque bytes used as a symmetric secret. Empty key
@@ -306,11 +319,11 @@ func decodeBase64Key(data []byte) ([]byte, bool) {
 	if compact == "" {
 		return nil, false
 	}
-	if decoded, err := base64.StdEncoding.DecodeString(compact); err == nil {
-		return decoded, true
-	}
-	if decoded, err := base64.RawURLEncoding.DecodeString(compact); err == nil {
-		return decoded, true
+	// Both alphabets, each with and without padding: tools disagree on it.
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding} {
+		if decoded, err := enc.DecodeString(compact); err == nil {
+			return decoded, true
+		}
 	}
 	return nil, false
 }
@@ -547,6 +560,8 @@ func isTextKey(data []byte) bool {
 // key material. Supports both private and public keys. For a JWK Set, sel
 // selects the matching key (kid first, then use/alg disambiguation).
 func parseKeyData(data []byte, sel keySelector) (any, error) {
+	data = trimBOM(data)
+
 	// Try JWK / JWK Set (JSON-based formats).
 	if key, err := parseJWK(data, sel); err == nil {
 		return key, nil
@@ -558,7 +573,12 @@ func parseKeyData(data []byte, sel keySelector) (any, error) {
 	}
 
 	// Try PEM decoding.
-	block, _ := pem.Decode(data)
+	block, rest := pem.Decode(data)
+	// openssl ecparam -genkey writes the curve in a block of its own before the
+	// key, which names it again.
+	for block != nil && block.Type == "EC PARAMETERS" {
+		block, rest = pem.Decode(rest)
+	}
 	if block != nil {
 		return parseDERKey(block.Bytes, block.Type)
 	}
@@ -725,12 +745,55 @@ func identifyJWK(data []byte) (kid string, ok bool) {
 }
 
 // selectJWK picks the best-matching entry from candidates (already filtered by
-// kid when one was specified) by narrowing on use ("sig" / "enc") and then on
-// the token's alg.
+// kid when one was specified). Keys whose type cannot carry the token's alg go
+// first: use and alg are optional metadata, so without that a set mixing key
+// types could yield an RSA key for an ES256 token and report a good signature as
+// INVALID. The rest is narrowed on use ("sig" / "enc") and then on alg. When no
+// key fits, the choice is unchanged and verification rejects it.
 func selectJWK(candidates []jose.JSONWebKey, sel keySelector) jose.JSONWebKey {
+	var fitting []jose.JSONWebKey
+	for _, k := range candidates {
+		if keyFitsAlg(k.Key, sel) {
+			fitting = append(fitting, k)
+		}
+	}
+	if len(fitting) > 0 {
+		candidates = fitting
+	}
 	candidates = narrowJWKs(candidates, sel.use, func(k jose.JSONWebKey) string { return k.Use })
 	candidates = narrowJWKs(candidates, sel.alg, func(k jose.JSONWebKey) string { return k.Algorithm })
 	return candidates[0]
+}
+
+// keyFitsAlg reports whether a key's type can be used with the token's alg. It
+// only ranks JWK Set entries; verifyLoadedKeySignature and go-jose decide
+// whether the chosen key is acceptable. An alg it does not know fits any key.
+func keyFitsAlg(key any, sel keySelector) bool {
+	if sel.alg == "" {
+		return true
+	}
+	pub := publicKeyForVerification(key)
+	if sel.use == "sig" {
+		if ec, ok := pub.(*ecdsa.PublicKey); ok {
+			// Each ES* alg is tied to one curve (RFC 7518 section 3.4).
+			return sel.alg == map[int]string{256: "ES256", 384: "ES384", 521: "ES512"}[ec.Curve.Params().BitSize]
+		}
+		return slices.Contains(validMethodsForKey(pub), sel.alg)
+	}
+	_, isRSA := pub.(*rsa.PublicKey)
+	_, isSecret := pub.([]byte)
+	switch {
+	case strings.HasPrefix(sel.alg, "RSA"):
+		return isRSA
+	case strings.HasPrefix(sel.alg, "ECDH-ES"):
+		_, isEd25519 := pub.(ed25519.PublicKey)
+		return !isRSA && !isSecret && !isEd25519
+	case sel.alg == "dir", strings.HasPrefix(sel.alg, "PBES2-"),
+		strings.HasPrefix(sel.alg, "A") && strings.HasSuffix(sel.alg, "KW"):
+		return isSecret
+	default:
+		return true
+	}
 }
 
 // narrowJWKs filters keys by one optional metadata attribute (such as use or

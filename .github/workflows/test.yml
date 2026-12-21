@@ -193,6 +193,50 @@ jobs:
             exit 1
           }
 
+      # Windows PowerShell 5.1 is what `irm | iex` runs in on stock Windows. It
+      # turns redirected native stderr into an error under 'Stop', and cosign
+      # writes its success message there, so both have to be present to test it.
+      - name: Install with Windows PowerShell 5.1 and cosign
+        shell: powershell
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'cosign-bin'
+          New-Item -ItemType Directory -Path $bin | Out-Null
+          $cosign = Join-Path $bin 'cosign.exe'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -UseBasicParsing -OutFile $cosign `
+            -Uri 'https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-windows-amd64.exe'
+          $expected = 'cbe953787074611f1334cbf37dc1cf953995bb8c45398eb4fc7bb781d29c1f2a'
+          if ((Get-FileHash -Algorithm SHA256 -Path $cosign).Hash -ne $expected) {
+            'cosign does not match its pinned checksum'
+            exit 1
+          }
+          $env:PATH = "$bin;$env:PATH"
+          $dir = Join-Path $env:RUNNER_TEMP 'jwtd-ps51'
+          ./install.ps1 -Dir $dir -NoModifyPath
+          & (Join-Path $dir 'jwtd.exe') --version
+
+      - name: Restore the old binary when an upgrade fails
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'jwtd-restore'
+          ./install.ps1 -Dir $dir -NoModifyPath
+          # Shadows the cmdlet inside install.ps1 and fails only the move of the
+          # new binary, as a virus scanner holding the file would.
+          function Move-Item {
+            param([string]$Path, [string]$Destination, [switch]$Force)
+            if ($Path -like '*.jwtd.install.*') { throw 'simulated lock' }
+            Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+          }
+          $failed = $false
+          try { ./install.ps1 -Dir $dir -NoModifyPath } catch { $failed = $true }
+          if (-not $failed) { 'the simulated lock must fail the upgrade'; exit 1 }
+          & (Join-Path $dir 'jwtd.exe') --version
+          $leftovers = @(Get-ChildItem -Path $dir -Force | Where-Object { $_.Name -ne 'jwtd.exe' })
+          if ($leftovers.Count -ne 0) {
+            "the installer left files behind: $($leftovers.Name -join ', ')"
+            exit 1
+          }
+
       - name: Write nothing when the release cannot be fetched
         shell: pwsh
         run: |
