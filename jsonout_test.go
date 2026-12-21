@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fatih/color"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -398,4 +399,72 @@ func TestDecodeJWTJSON_CertificateEdgeCases(t *testing.T) {
 	if !ok || len(certs) != 1 || certs[0].(map[string]any)["error"] != "x5c is empty" {
 		t.Errorf("certificates = %v, want the empty-x5c note in both modes", out["certificates"])
 	}
+}
+
+// TestJSON_BinaryPayloadIsNotCorrupted: encoding/json replaces invalid UTF-8
+// with U+FFFD, so bytes that are not text are emitted as base64url and marked.
+func TestJSON_BinaryPayloadIsNotCorrupted(t *testing.T) {
+	binary := []byte{0xff, 0xfe, 0x01}
+	const encoded = "__4B"
+	rsaKey := generateRSAKey(t)
+	keyFile := writeKeyFile(t, rsaKey)
+	secret := []byte("secret")
+	header := map[string]any{"alg": "HS256"}
+	decode := func(t *testing.T, args ...string) map[string]any {
+		t.Helper()
+		out, _, err := runCLI(t, append([]string{"--json"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := decodeJSON([]byte(out), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	for name, tt := range map[string]struct {
+		args  []string
+		field string
+	}{
+		"compact JWS": {[]string{signCompactRawJWS(t, header, binary, jwt.SigningMethodHS256, secret)}, "payload"},
+		"JWS JSON":    {[]string{makeFlattenedJWSJSON(t, header, nil, binary, jwt.SigningMethodHS256, secret)}, "payload"},
+		"JWE":         {[]string{"--key", keyFile, encryptJWE(t, rsaKey, binary)}, "decryptedPayload"},
+		"JWE aad": {[]string{encryptMultiJWEJSON(t,
+			[]jose.Recipient{{Algorithm: jose.RSA_OAEP_256, Key: &rsaKey.PublicKey}}, []byte("x"), binary)}, "aad"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := decode(t, tt.args...)
+			if m[tt.field] != encoded || m[tt.field+"Encoding"] != "base64url" {
+				t.Errorf("%s = %#v, encoding %#v; want %q as base64url", tt.field, m[tt.field], m[tt.field+"Encoding"], encoded)
+			}
+			if tt.field == "aad" {
+				return
+			}
+			out, stderr, err := runCLI(t, append([]string{"--json", "--payload"}, tt.args...)...)
+			if err != nil || out != `"`+encoded+`"`+"\n" || !strings.Contains(stderr, "base64url") {
+				t.Errorf("--payload: out = %q, stderr = %q, err = %v", out, stderr, err)
+			}
+		})
+	}
+
+	t.Run("text is unchanged and unmarked", func(t *testing.T) {
+		m := decode(t, signCompactRawJWS(t, header, []byte("h\u00e9llo"), jwt.SigningMethodHS256, secret))
+		if _, marked := m["payloadEncoding"]; m["payload"] != "h\u00e9llo" || marked {
+			t.Errorf("got %#v", m)
+		}
+	})
+
+	t.Run("diff encodes both sides alike", func(t *testing.T) {
+		a := signCompactRawJWS(t, header, binary, jwt.SigningMethodHS256, secret)
+		b := signCompactRawJWS(t, header, []byte("text"), jwt.SigningMethodHS256, secret)
+		out, _, err := runDiffCLI(t, "--json", a, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := decodeDiffJSONOut(t, out)["rawPayload"].(map[string]any)
+		if raw["old"] != encoded || raw["new"] != "dGV4dA" || raw["encoding"] != "base64url" {
+			t.Errorf("rawPayload = %#v", raw)
+		}
+	})
 }

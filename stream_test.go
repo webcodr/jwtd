@@ -331,3 +331,30 @@ func TestInteractive_FailedTokenPrintsNoSeparator(t *testing.T) {
 		t.Errorf("a failed token left a blank line: %q", out.String())
 	}
 }
+
+// TestStream_OverlongLineIsSkipped: one bad line must not leave the tokens
+// after it unchecked and unreported.
+func TestStream_OverlongLineIsSkipped(t *testing.T) {
+	token := makeJWT(`{"alg":"HS256"}`, `{"sub":"x"}`, "c2ln")
+	long := strings.Repeat("a", maxStdinTokenBytes+10_000)
+	for name, tt := range map[string]struct{ in, out string }{
+		"in the middle": {token + "\n" + long + "\n" + token + "\n", "x\nx\n"},
+		"just over":     {long[:maxStdinTokenBytes+1] + "\n" + token + "\n", "x\n"},
+		"last":          {token + "\n" + long, "x\n"},
+		"only":          {long + "\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			err := runStream(strings.NewReader(tt.in), &out, &errOut, decodeOptions{sel: selection{kind: selectClaim, claim: "sub"}})
+			if !errors.Is(err, errStreamFailed) {
+				t.Fatalf("err = %v, want errStreamFailed", err)
+			}
+			if out.String() != tt.out {
+				t.Errorf("stdout = %q, want %q", out.String(), tt.out)
+			}
+			if n := strings.Count(errOut.String(), "Error (line"); n != 1 {
+				t.Errorf("%d errors reported, want 1:\n%s", n, errOut.String())
+			}
+		})
+	}
+}

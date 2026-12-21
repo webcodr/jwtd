@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fatih/color"
 )
@@ -1414,7 +1415,10 @@ type plaintextDiffJSON struct {
 	Old    *any            `json:"old,omitempty"`
 	New    *any            `json:"new,omitempty"`
 	Value  *any            `json:"value,omitempty"`
-	Note   string          `json:"note,omitempty"`
+	// Encoding is "base64url" when either payload is not valid UTF-8; it then
+	// applies to every value here, so the two sides stay comparable.
+	Encoding string `json:"encoding,omitempty"`
+	Note     string `json:"note,omitempty"`
 }
 
 type sdjwtDiffJSON struct {
@@ -1545,14 +1549,21 @@ func buildPlaintextDiffJSON(p *plaintextDiff, showAll bool) *plaintextDiffJSON {
 			pj.New = &n
 		}
 	default:
+		text := func(b []byte) string { return string(b) }
+		if !utf8.Valid(p.oldRaw) || !utf8.Valid(p.newRaw) {
+			text = base64.RawURLEncoding.EncodeToString
+			if !p.equal || showAll {
+				pj.Encoding = encodingBase64URL
+			}
+		}
 		if p.equal {
 			if showAll {
-				var v any = string(p.oldRaw)
+				var v any = text(p.oldRaw)
 				pj.Value = &v
 			}
 		} else {
-			var o any = string(p.oldRaw)
-			var n any = string(p.newRaw)
+			var o any = text(p.oldRaw)
+			var n any = text(p.newRaw)
 			pj.Old = &o
 			pj.New = &n
 		}

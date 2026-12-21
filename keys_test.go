@@ -14,8 +14,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -295,15 +297,6 @@ func TestLoadKey_RejectsMalformedStructuredData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshaling unsupported DER: %v", err)
 	}
-	publicKey := generateRSAKey(t)
-	publicJWK, err := json.Marshal(jose.JSONWebKey{Key: &publicKey.PublicKey})
-	if err != nil {
-		t.Fatalf("marshaling public JWK: %v", err)
-	}
-	publicJWKSet, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &publicKey.PublicKey}}})
-	if err != nil {
-		t.Fatalf("marshaling public JWK Set: %v", err)
-	}
 	tests := []struct {
 		name string
 		data []byte
@@ -350,8 +343,6 @@ func TestLoadKey_RejectsMalformedStructuredData(t *testing.T) {
 		{name: "marker in truncated value string", data: []byte(`{"label":"truncated kty`)},
 		{name: "BOM-prefixed malformed JWK JSON", data: []byte("\xef\xbb\xbf{\"kty\":\"RSA\",\"n\":")},
 		{name: "BOM-prefixed malformed JWK with escaped kty", data: []byte("\xef\xbb\xbf{\"\\u006bty\":\"oct\",\"k\":")},
-		{name: "BOM-prefixed public JWK", data: append([]byte{0xef, 0xbb, 0xbf}, publicJWK...)},
-		{name: "BOM-prefixed public JWK Set", data: append([]byte{0xef, 0xbb, 0xbf}, publicJWKSet...)},
 		{name: "valid unsupported JSON object", data: []byte(`{"secret":"value"}`)},
 		{name: "unsupported ASN.1 DER sequence", data: unsupportedDER},
 	}
@@ -1323,5 +1314,123 @@ func TestLoadKey_JSONNeverGetsTheSymmetricHint(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestLoadKeyForToken_JWKSetSkipsIncompatibleKeyTypes: a key that cannot carry
+// the token's alg is never the right one, so without a kid or alg to go by it
+// must not be picked ahead of one that can.
+func TestLoadKeyForToken_JWKSetSkipsIncompatibleKeyTypes(t *testing.T) {
+	rsaKey := generateRSAKey(t)
+	p256, p384 := generateECKey(t), generateECKeyOn(t, elliptic.P384())
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	set := writeJWKSetFile(t, "mixed.json",
+		jose.JSONWebKey{Key: &rsaKey.PublicKey},
+		jose.JSONWebKey{Key: &p384.PublicKey},
+		jose.JSONWebKey{Key: &p256.PublicKey},
+		jose.JSONWebKey{Key: secret},
+	)
+	for _, tt := range []struct {
+		use, alg string
+		want     any
+	}{
+		{"sig", "RS256", &rsaKey.PublicKey},
+		{"sig", "ES256", &p256.PublicKey},
+		{"sig", "ES384", &p384.PublicKey},
+		{"sig", "HS256", secret},
+		{"enc", "RSA-OAEP-256", &rsaKey.PublicKey},
+		{"enc", "ECDH-ES+A256KW", &p384.PublicKey},
+		{"enc", "A256KW", secret},
+		{"enc", "dir", secret},
+	} {
+		t.Run(tt.use+" "+tt.alg, func(t *testing.T) {
+			got, err := loadKeyForToken(nil, set, keySelector{use: tt.use, alg: tt.alg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("selected %T, want %T", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("no compatible key is still INVALID", func(t *testing.T) {
+		rsaOnly := writeJWKSetFile(t, "rsa.json", jose.JSONWebKey{Key: &rsaKey.PublicKey})
+		if err := verifySignature(io.Discard, makeJWT(`{"alg":"HS256"}`, `{}`, "c2ln"), rsaOnly); !errors.Is(err, errInvalidSignature) {
+			t.Fatalf("err = %v, want errInvalidSignature", err)
+		}
+	})
+}
+
+// TestLoadKey_OpenSSLECParameters: `openssl ecparam -genkey` writes the curve
+// in a block of its own before the key.
+func TestLoadKey_OpenSSLECParameters(t *testing.T) {
+	key := generateECKey(t)
+	keyPEM, err := os.ReadFile(writeECKeyFile(t, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}})
+	loaded, err := loadKey(writeTempFile(t, "ec.pem", append(params, keyPEM...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := loaded.(*ecdsa.PrivateKey); !ok || !got.Equal(key) {
+		t.Fatalf("loaded %T, want the EC private key", loaded)
+	}
+}
+
+// TestLoadKey_PEMNeverGetsTheSymmetricHint: a PEM block is a key or a
+// certificate, never a shared secret, and may well be a published one.
+func TestLoadKey_PEMNeverGetsTheSymmetricHint(t *testing.T) {
+	for _, blockType := range []string{"PUBLIC KEY", "ENCRYPTED PRIVATE KEY", "EC PARAMETERS"} {
+		_, err := loadKey(writePEMFile(t, "key.pem", blockType, []byte("unreadable")))
+		if err == nil || strings.Contains(err.Error(), "hmac:") || !strings.Contains(err.Error(), blockType) {
+			t.Errorf("%s: err = %v, want an error naming the block without an hmac: hint", blockType, err)
+		}
+	}
+}
+
+func TestDecodeBase64Key_AllVariants(t *testing.T) {
+	want := []byte{0xfb, 0xff, 0xfe, 0x01} // needs both padding and the 62/63 alphabet
+	for name, enc := range map[string]*base64.Encoding{
+		"standard": base64.StdEncoding, "standard unpadded": base64.RawStdEncoding,
+		"url": base64.URLEncoding, "url unpadded": base64.RawURLEncoding,
+	} {
+		if got, ok := decodeBase64Key([]byte(enc.EncodeToString(want))); !ok || !bytes.Equal(got, want) {
+			t.Errorf("%s: got % x, %v", name, got, ok)
+		}
+	}
+}
+
+// TestLoadKey_ByteOrderMark: Windows PowerShell 5.1 writes a BOM with
+// -Encoding utf8. It is not part of a key, so the key loads as the public key
+// it is, never as a symmetric secret; an hmac: secret stays byte-exact.
+func TestLoadKey_ByteOrderMark(t *testing.T) {
+	const bom = "\ufeff"
+	key := generateRSAKey(t)
+	jwk, err := json.Marshal(jose.JSONWebKey{Key: &key.PublicKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(writeRSAPublicKeyFile(t, &key.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"jwk": string(jwk), "jwk set": `{"keys":[` + string(jwk) + `]}`, "pem": string(keyPEM), "base64": base64.StdEncoding.EncodeToString(jwk),
+	} {
+		loaded, err := loadKey(writeTempFile(t, "key", []byte(bom+data)))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got, ok := loaded.(*rsa.PublicKey); !ok || !got.Equal(&key.PublicKey) {
+			t.Errorf("%s: loaded %T", name, loaded)
+		}
+	}
+	secret, err := loadKey("hmac:" + writeTempFile(t, "secret", []byte(bom+"secret")))
+	if err != nil || !bytes.Equal(secret.([]byte), []byte(bom+"secret")) {
+		t.Errorf("hmac: secret = %q, %v; must stay byte-exact", secret, err)
 	}
 }

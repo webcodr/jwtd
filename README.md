@@ -266,12 +266,12 @@ The `--key` flag accepts:
 - **PEM files**: RSA, EC, or Ed25519 keys (private or public), and X.509 certificates
 - **DER files**: PKCS#1, PKCS#8, SEC 1, or PKIX encoded keys, and X.509 certificates
 - **OpenSSH public keys**: `id_*.pub` files, `authorized_keys` lines, or RFC 4716 armor holding one Ed25519, RSA, or ECDSA key
-- **JWK files**: Single JSON Web Key or JWK Set (the entry matching the token's `kid` is used, disambiguated by `use` and `alg`; the first matching key when the token has no `kid`). Entries of a set with a key type jwtd does not support are ignored, unless the token's `kid` names one, which is an error
+- **JWK files**: Single JSON Web Key or JWK Set (the entry matching the token's `kid` is used, disambiguated by key type, `use`, and `alg`; the first matching key when the token has no `kid`). Entries of a set with a key type jwtd does not support are ignored, unless the token's `kid` names one, which is an error
 - **Base64 strings**: Base64 or base64url encoded key material (PEM, DER, certificate, JWK, or an SSH public key, including the bare base64 field of a `.pub` line)
 - **Symmetric key files**: `hmac:<file>` uses the file's bytes as a symmetric key
 - **Literal secrets**: `raw:<secret>` uses the text after the prefix as a symmetric key verbatim
 
-Key detection first honors the `raw:` and `hmac:` prefixes, then tries an existing file path, then standard base64 followed by base64url. File contents and decoded inline data are parsed as JWK/JWK Set, then PEM, then DER keys or X.509 certificates, then SSH public keys. Base64-encoded key material is decoded the same way whether it arrives inline or in a text file. For signature verification, jwtd extracts the public key from X.509 certificates. For `hmac:` files, trailing newlines are trimmed only when the content is printable ASCII text (with tab, CR, and LF allowed); UTF-8/non-ASCII and other binary files remain byte-exact.
+Key detection first honors the `raw:` and `hmac:` prefixes, then tries an existing file path, then standard base64 followed by base64url, each with or without padding. File contents and decoded inline data are parsed as JWK/JWK Set, then PEM, then DER keys or X.509 certificates, then SSH public keys. Base64-encoded key material is decoded the same way whether it arrives inline or in a text file. For signature verification, jwtd extracts the public key from X.509 certificates. For `hmac:` files, trailing newlines are trimmed only when the content is printable ASCII text (with tab, CR, and LF allowed); UTF-8/non-ASCII and other binary files remain byte-exact.
 
 **Symmetric secrets must be explicit.** Key material that does not parse as PEM, DER, JWK, an X.509 certificate, or an SSH public key is an error, not a symmetric key. jwtd used to fall back to using such bytes as an HMAC secret, which made any unsupported key format forgeable: a public key is a published value, so anyone who knew its bytes could sign an HS256 token that verified against it. Pass symmetric secrets as `hmac:<file>` or `raw:<secret>` and the failure direction stays closed regardless of what format turns up.
 
@@ -375,6 +375,8 @@ jwtd --json --key key.pem eyJhbGciOiJSUzI1NiIs... | jq .signatureValid
 
 A JWT is emitted as `{ "header", "payload", "signature" }` (plus `"certificates"` when the header carries `x5c`), plus `"signatureValid"` when a key is provided and `"claimsValid"` when claim validation is requested. Timestamps stay as their raw numeric claim values (no RFC3339 conversion) so consumers can do their own date math, and numbers are preserved exactly. A JWE is emitted as `{ "protectedHeader", ... }` with either the encrypted part sizes (no key) or the decrypted payload (with a key). When the decrypted payload is itself a token, `"nested"` holds it in the same shape (with `"signatureValid"` when it was verified), and `"decryptedPayload"` keeps the compact string. `"claimsValid"` always sits on the top-level object. An invalid signature at any depth still prints the JSON and then exits nonzero.
 
+A payload that is not valid UTF-8 is emitted as unpadded base64url and marked with `"payloadEncoding": "base64url"` (`"decryptedPayloadEncoding"` for a JWE, `"aadEncoding"` for AAD, `"encoding"` in `jwtd diff --json`). `--payload --json` prints the same base64url string and says so on stderr.
+
 ### Extract a section or claim
 
 Use `--header`, `--payload`, or `--claim <name>` to print only that part of the token, for example to capture a claim in a shell variable without `jq`:
@@ -417,7 +419,7 @@ cat tokens.txt | jwtd --stream -q --key pub.pem --verify-claims         # check 
 jwtd --stream                                                           # looping interactive TTY prompt
 ```
 
-In piped `--stream` mode, blank lines are skipped, optional `Authorization: Bearer ` prefixes and surrounding quotes are stripped per line, and each line is bounded by the same 16 MiB limit as single-token stdin. Human output separates decoded tokens with `---`; `--json` emits compact NDJSON. Processing continues past malformed lines or failed signature/claim checks (reporting line-numbered errors on stderr and withholding stdout on failed `--claim`/`--payload` extractions), and exits nonzero at EOF if any token failed. Without `--stream`, piped stdin keeps supporting wrapped multi-line tokens and pretty-printed JSON Serialization.
+In piped `--stream` mode, blank lines are skipped, optional `Authorization: Bearer ` prefixes and surrounding quotes are stripped per line, and each line is bounded by the same 16 MiB limit as single-token stdin (a longer line is reported and skipped). Human output separates decoded tokens with `---`; `--json` emits compact NDJSON. Processing continues past malformed lines or failed signature/claim checks (reporting line-numbered errors on stderr and withholding stdout on failed `--claim`/`--payload` extractions), and exits nonzero at EOF if any token failed. Without `--stream`, piped stdin keeps supporting wrapped multi-line tokens and pretty-printed JSON Serialization.
 
 On an interactive TTY, `jwtd --stream` prompts in a loop until you submit an empty line, `exit`, `quit`, Ctrl+D, or Ctrl+C.
 

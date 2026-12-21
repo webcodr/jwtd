@@ -908,10 +908,12 @@ type jwsJSONSigOut struct {
 }
 
 type jwsJSONOut struct {
-	Serialization string          `json:"serialization"`
-	Payload       *any            `json:"payload"`
-	Signatures    []jwsJSONSigOut `json:"signatures"`
-	ClaimsValid   *bool           `json:"claimsValid,omitempty"`
+	Serialization string `json:"serialization"`
+	Payload       *any   `json:"payload"`
+	// PayloadEncoding is as in jwtJSON.
+	PayloadEncoding string          `json:"payloadEncoding,omitempty"`
+	Signatures      []jwsJSONSigOut `json:"signatures"`
+	ClaimsValid     *bool           `json:"claimsValid,omitempty"`
 }
 
 type jweJSONRecipientOut struct {
@@ -923,13 +925,14 @@ type jweJSONRecipientOut struct {
 func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 	jws := l.jsonJWS
 	var payload any
+	var encoding string
 	switch {
 	case jws.claims != nil:
 		payload = map[string]any(jws.claims)
 	case jws.hasJSONValue:
 		payload = jws.jsonValue
 	default:
-		payload = string(jws.rawPayload)
+		payload, encoding = textOrBase64URL(jws.rawPayload)
 	}
 
 	sigs := make([]jwsJSONSigOut, 0, len(jws.signatures))
@@ -948,9 +951,10 @@ func buildJSONJWSOut(l *tokenLayer) *jwsJSONOut {
 		sigs = append(sigs, entry)
 	}
 	return &jwsJSONOut{
-		Serialization: jws.serialization,
-		Payload:       &payload,
-		Signatures:    sigs,
+		Serialization:   jws.serialization,
+		Payload:         &payload,
+		PayloadEncoding: encoding,
+		Signatures:      sigs,
 	}
 }
 
